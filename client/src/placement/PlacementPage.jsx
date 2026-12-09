@@ -4,21 +4,24 @@ import { Link, Navigate } from 'react-router-dom';
 import StudentShell from '../app/StudentShell.jsx';
 import { useAuth } from '../auth/useAuth.js';
 import PlacementQuestionCard from './PlacementQuestionCard.jsx';
-import { fetchPlacementTest } from './api.js';
+import { fetchPlacementTest, submitPlacement } from './api.js';
 import { readPlacementProgress, savePlacementProgress } from './placementProgressStorage.js';
 import {
   canFinishPlacement,
   countAnswerableQuestions,
   countAnsweredQuestions,
   createPlacementViewState,
-  finishPlacement,
   getCurrentQuestion,
   hydratePlacementViewState,
   nextQuestion,
   previousQuestion,
+  toPlacementAnswers,
   withDropdownAnswer,
   withOptionAnswer,
   withPlacementError,
+  withPlacementResult,
+  withPlacementSubmitError,
+  withPlacementSubmitting,
 } from './placementViewState.js';
 
 const SECONDARY_BUTTON =
@@ -67,20 +70,38 @@ function TestMeta({ test }) {
 function PlacementSummary({ viewState, onReview }) {
   const answerable = countAnswerableQuestions(viewState.test);
   const answered = countAnsweredQuestions(viewState);
+  const cefr = viewState.result?.cefr ?? null;
+  const level = cefr?.finalCefr ?? viewState.result?.currentLevel ?? null;
 
   return (
     <section className="rounded-[2rem] border border-emerald-400/30 bg-emerald-400/10 p-6">
       <p className="text-xs font-semibold tracking-[0.2em] text-emerald-300 uppercase">
-        Diagnostic captured
+        Diagnostic marked
       </p>
-      <h2 className="mt-2 text-2xl font-semibold text-white">Answers captured</h2>
+      <h2 className="mt-2 text-2xl font-semibold text-white">
+        {level ? `Provisional level: ${level}` : 'Answers captured'}
+      </h2>
       <p className="mt-2 text-sm text-emerald-50">
-        {answered} of {answerable} answers captured. Your answers stay in this browser tab.
+        {answered} of {answerable} answers captured and marked on the server.
       </p>
-      <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-300">
-        Server-side marking arrives with the submissions ticket (FR04), so no CEFR baseline is shown
-        yet. You can set your target and deadline now.
-      </p>
+
+      {level ? (
+        <>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-300">
+            This baseline is provisional because Writing and Speaking are not assessed in the
+            placement runner. A lecturer review completes the four-skill profile.
+          </p>
+          {Array.isArray(cefr?.assessedSkills) && cefr.assessedSkills.length > 0 ? (
+            <p className="mt-2 text-xs font-medium tracking-[0.12em] text-emerald-200 uppercase">
+              Assessed: {cefr.assessedSkills.join(' · ')}
+            </p>
+          ) : null}
+        </>
+      ) : (
+        <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-300">
+          The server did not return a CEFR level. Your answers are stored with the attempt.
+        </p>
+      )}
 
       <div className="mt-5 flex flex-wrap gap-3">
         <Link to="/goals" className={PRIMARY_BUTTON}>
@@ -95,7 +116,7 @@ function PlacementSummary({ viewState, onReview }) {
 }
 
 export default function PlacementPage() {
-  const { user } = useAuth();
+  const { user, updateUser } = useAuth();
   const [viewState, setViewState] = useState(createPlacementViewState);
   const [reloadCount, setReloadCount] = useState(0);
 
@@ -146,6 +167,34 @@ export default function PlacementPage() {
   const totalQuestions = viewState.test?.questions?.length ?? 0;
   const answerable = countAnswerableQuestions(viewState.test);
   const answered = countAnsweredQuestions(viewState);
+
+  async function handleFinish() {
+    if (!canFinishPlacement(viewState)) {
+      return;
+    }
+
+    const answers = toPlacementAnswers(viewState);
+    const testId = viewState.test.id;
+
+    setViewState((current) => withPlacementSubmitting(current));
+
+    try {
+      const result = await submitPlacement(testId, answers);
+
+      setViewState((current) => withPlacementResult(current, result));
+
+      if (typeof result?.currentLevel === 'string') {
+        updateUser({ currentLevel: result.currentLevel });
+      }
+    } catch (error) {
+      setViewState((current) =>
+        withPlacementSubmitError(current, {
+          message: error?.message,
+          details: error?.details,
+        })
+      );
+    }
+  }
 
   return (
     <StudentShell active="placement">
@@ -205,13 +254,41 @@ export default function PlacementPage() {
 
         {viewState.status === 'ready' || viewState.status === 'finished' ? (
           <>
+            {viewState.submitStatus === 'error' ? (
+              <div
+                role="alert"
+                className="rounded-2xl border border-rose-400/30 bg-rose-400/10 p-5 text-sm text-rose-100"
+              >
+                <p className="font-semibold">
+                  {viewState.submitError?.message ?? 'Unable to submit the diagnostic.'}
+                </p>
+                {viewState.submitError?.details?.length ? (
+                  <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-rose-100/90">
+                    {viewState.submitError.details.map((detail) => (
+                      <li key={detail}>{detail}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                <p className="mt-2 text-xs text-rose-100/80">
+                  Your answers are still here. Finish the diagnostic again to retry.
+                </p>
+              </div>
+            ) : null}
+
             <TestMeta test={viewState.test} />
 
             {viewState.status === 'finished' ? (
               <PlacementSummary
                 viewState={viewState}
                 onReview={() =>
-                  setViewState((current) => ({ ...current, status: 'ready', completedAt: null }))
+                  setViewState((current) => ({
+                    ...current,
+                    status: 'ready',
+                    completedAt: null,
+                    result: null,
+                    submitStatus: 'idle',
+                    submitError: null,
+                  }))
                 }
               />
             ) : (
@@ -274,11 +351,13 @@ export default function PlacementPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setViewState((current) => finishPlacement(current))}
+                      onClick={handleFinish}
                       disabled={!canFinishPlacement(viewState)}
                       className={PRIMARY_BUTTON}
                     >
-                      Finish diagnostic
+                      {viewState.submitStatus === 'submitting'
+                        ? 'Submitting…'
+                        : 'Finish diagnostic'}
                     </button>
                   </div>
                 </div>

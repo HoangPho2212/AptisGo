@@ -9,6 +9,7 @@ export const PLACEMENT_PROGRESS_KEY = 'aptis-go:placement-progress';
  * @property {Record<string, object>} answers
  * @property {number} currentIndex
  * @property {string|null} completedAt
+ * @property {object|null} [result]
  * @property {string} updatedAt
  */
 
@@ -33,6 +34,9 @@ function isValidProgress(value) {
     !Array.isArray(value.answers) &&
     Number.isInteger(value.currentIndex) &&
     (value.completedAt === null || typeof value.completedAt === 'string') &&
+    (value.result === undefined ||
+      value.result === null ||
+      (typeof value.result === 'object' && !Array.isArray(value.result))) &&
     typeof value.updatedAt === 'string'
   );
 }
@@ -60,6 +64,7 @@ export function savePlacementProgress(viewState, now = new Date()) {
     answers: viewState.answers,
     currentIndex: viewState.currentIndex,
     completedAt: viewState.completedAt,
+    result: viewState.result ?? null,
     updatedAt: now.toISOString(),
   };
 

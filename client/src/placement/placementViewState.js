@@ -30,6 +30,9 @@ export function createPlacementViewState() {
     currentIndex: 0,
     error: null,
     completedAt: null,
+    submitStatus: 'idle',
+    submitError: null,
+    result: null,
   };
 }
 
@@ -55,6 +58,9 @@ export function withPlacementTest(viewState, test) {
     currentIndex: 0,
     error: null,
     completedAt: null,
+    submitStatus: 'idle',
+    submitError: null,
+    result: null,
   };
 }
 
@@ -77,6 +83,9 @@ export function withPlacementError(viewState, error = {}) {
         ? error.details.filter((item) => typeof item === 'string')
         : [],
     },
+    submitStatus: 'idle',
+    submitError: null,
+    result: null,
   };
 }
 
@@ -231,11 +240,49 @@ export function countAnsweredQuestions(viewState) {
 }
 
 /**
+ * Convert captured answers to the `POST /api/submissions` Contract. Only
+ * answered, answerable questions are sent; stale dropdown keys are dropped.
+ *
+ * @param {PlacementViewState} viewState
+ * @returns {Array<{ questionId: string, submittedAnswer: unknown }>}
+ */
+export function toPlacementAnswers(viewState) {
+  const answers = [];
+
+  for (const question of questionsOf(viewState)) {
+    const answer = viewState.answers[question.id];
+
+    if (!isQuestionAnswered(question, answer)) {
+      continue;
+    }
+
+    if (question.questionType === 'mcq_single') {
+      answers.push({ questionId: String(question.id), submittedAnswer: answer.optionIndex });
+      continue;
+    }
+
+    const selections = {};
+
+    for (const set of question.dropdownSets) {
+      const selected = answer.selections[set.id];
+
+      if (Number.isInteger(selected)) {
+        selections[set.id] = selected;
+      }
+    }
+
+    answers.push({ questionId: String(question.id), submittedAnswer: selections });
+  }
+
+  return answers;
+}
+
+/**
  * @param {PlacementViewState} viewState
  * @returns {boolean}
  */
 export function canFinishPlacement(viewState) {
-  if (viewState.status !== 'ready') {
+  if (viewState.status !== 'ready' || viewState.submitStatus === 'submitting') {
     return false;
   }
 
@@ -258,6 +305,74 @@ export function finishPlacement(viewState, now = new Date()) {
     ...viewState,
     status: 'finished',
     completedAt: now.toISOString(),
+    submitStatus: 'idle',
+    submitError: null,
+  };
+}
+
+/**
+ * @param {PlacementViewState} viewState
+ * @returns {PlacementViewState}
+ */
+export function withPlacementSubmitting(viewState) {
+  if (viewState.status !== 'ready') {
+    return viewState;
+  }
+
+  return {
+    ...viewState,
+    submitStatus: 'submitting',
+    submitError: null,
+  };
+}
+
+/**
+ * @param {PlacementViewState} viewState
+ * @param {object} result
+ * @param {Date} [now]
+ * @returns {PlacementViewState}
+ */
+export function withPlacementResult(viewState, result, now = new Date()) {
+  const answerable = countAnswerableQuestions(viewState.test);
+  const ready =
+    viewState.status === 'ready' &&
+    answerable > 0 &&
+    countAnsweredQuestions(viewState) === answerable;
+
+  if (!ready) {
+    return viewState;
+  }
+
+  return {
+    ...viewState,
+    status: 'finished',
+    completedAt: now.toISOString(),
+    result,
+    submitStatus: 'idle',
+    submitError: null,
+  };
+}
+
+/**
+ * @param {PlacementViewState} viewState
+ * @param {{ message?: string, details?: string[] }} error
+ * @returns {PlacementViewState}
+ */
+export function withPlacementSubmitError(viewState, error = {}) {
+  if (viewState.status !== 'ready') {
+    return viewState;
+  }
+
+  return {
+    ...viewState,
+    submitStatus: 'error',
+    submitError: {
+      message:
+        typeof error.message === 'string' ? error.message : 'Unable to submit the diagnostic.',
+      details: Array.isArray(error.details)
+        ? error.details.filter((item) => typeof item === 'string')
+        : [],
+    },
   };
 }
 
@@ -286,12 +401,20 @@ export function hydratePlacementViewState(saved, test) {
   const currentIndex =
     questions.length === 0 ? 0 : Math.min(questions.length - 1, Math.max(0, requestedIndex));
   const completedAt = typeof saved.completedAt === 'string' ? saved.completedAt : null;
+  const result =
+    saved.result !== null && typeof saved.result === 'object' && !Array.isArray(saved.result)
+      ? saved.result
+      : null;
+  const hasResult = result !== null;
 
   return {
     ...fresh,
     answers,
     currentIndex,
-    status: completedAt ? 'finished' : 'ready',
-    completedAt,
+    status: hasResult && completedAt ? 'finished' : 'ready',
+    completedAt: hasResult ? completedAt : null,
+    result,
+    submitStatus: 'idle',
+    submitError: null,
   };
 }

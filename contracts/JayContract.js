@@ -97,6 +97,59 @@ function validateWritingWordCount(part, text = '') {
 }
 
 /**
+ * Official Aptis skill-level threshold mapping.
+ * 0-19: A1, 20-34: A2, 35-37: B1/B2 borderline, 38-47: B2, 48-50: C1.
+ *
+ * @param {number} score
+ * @returns {{ cefr: string, isBorderline: boolean, targetBump?: string }}
+ */
+function mapSkillToCefr(score) {
+  if (score >= 48) return { cefr: 'C1', isBorderline: false };
+  if (score >= 38) return { cefr: 'B2', isBorderline: false };
+  if (score >= 35 && score <= 37) return { cefr: 'B1', isBorderline: true, targetBump: 'B2' };
+  if (score >= 20) return { cefr: 'A2', isBorderline: false };
+  return { cefr: 'A1', isBorderline: false };
+}
+
+/**
+ * Apply the Core borderline modifier to a chosen set of skills.
+ *
+ * @param {Record<string, number>} scores
+ * @param {string[]} skills
+ * @returns {{ skillCefr: Record<string, string>, borderlineElevated: boolean }}
+ */
+function resolveSkillCefr(scores, skills) {
+  const skillCefr = {};
+  let borderlineElevated = false;
+  const coreEligibleForBump = (scores.core ?? 0) >= 35;
+
+  for (const skill of skills) {
+    const meta = mapSkillToCefr(scores[skill] ?? 0);
+
+    if (meta.isBorderline && coreEligibleForBump) {
+      skillCefr[skill] = meta.targetBump;
+      borderlineElevated = true;
+    } else {
+      skillCefr[skill] = meta.cefr;
+    }
+  }
+
+  return { skillCefr, borderlineElevated };
+}
+
+/**
+ * @param {Record<string, string>} skillCefr
+ * @returns {string}
+ */
+function lowestCefr(skillCefr) {
+  const cefrLevels = ['A1', 'A2', 'B1', 'B2', 'C1'];
+
+  return Object.values(skillCefr).reduce((min, current) => {
+    return cefrLevels.indexOf(current) < cefrLevels.indexOf(min) ? current : min;
+  }, 'C1');
+}
+
+/**
  * Official Aptis CEFR Scaling & Borderline Modifier Calculation
  * Each skill is 0-50 pts (Total 200 pts).
  * Core (0-50) serves as a borderline CEFR modifier.
@@ -106,58 +159,72 @@ function validateWritingWordCount(part, text = '') {
 function calculateCefrProfile(scores) {
   const { reading = 0, listening = 0, writing = 0, speaking = 0, core = 0 } = scores;
   const scaledTotal = reading + listening + writing + speaking; // 0 to 200
-
-  // Skill-level standard threshold mappings:
-  // 0 - 19: A1
-  // 20 - 34: A2
-  // 35 - 37: B1/B2 Borderline
-  // 38 - 47: B2
-  // 48 - 50: C1
-  const mapSkillToCefr = (score) => {
-    if (score >= 48) return { cefr: 'C1', isBorderline: false };
-    if (score >= 38) return { cefr: 'B2', isBorderline: false };
-    if (score >= 35 && score <= 37) return { cefr: 'B1', isBorderline: true, targetBump: 'B2' };
-    if (score >= 20) return { cefr: 'A2', isBorderline: false };
-    return { cefr: 'A1', isBorderline: false };
-  };
-
-  const skillCefr = {
-    reading: mapSkillToCefr(reading),
-    listening: mapSkillToCefr(listening),
-    writing: mapSkillToCefr(writing),
-    speaking: mapSkillToCefr(speaking),
-  };
-
-  let borderlineElevated = false;
-  const coreEligibleForBump = core >= 35; // British Council rule: high Core score (>=35/50) elevates borderline skills
-
-  const resolvedSkillCefr = {};
-  for (const [skill, meta] of Object.entries(skillCefr)) {
-    if (meta.isBorderline && coreEligibleForBump) {
-      resolvedSkillCefr[skill] = meta.targetBump;
-      borderlineElevated = true;
-    } else {
-      resolvedSkillCefr[skill] = meta.cefr;
-    }
-  }
-
-  // Overall CEFR profile:
-  // If any skill is below B2, overall certified qualification remains at that lower level (e.g., B1),
-  // unless elevated by the Core modifier.
-  const cefrLevels = ['A1', 'A2', 'B1', 'B2', 'C1'];
-  const minSkillCefr = Object.values(resolvedSkillCefr).reduce((min, curr) => {
-    return cefrLevels.indexOf(curr) < cefrLevels.indexOf(min) ? curr : min;
-  }, 'C1');
-
-  const finalCefr = minSkillCefr;
+  const { skillCefr, borderlineElevated } = resolveSkillCefr(
+    { reading, listening, writing, speaking, core },
+    ['reading', 'listening', 'writing', 'speaking']
+  );
 
   return {
     scaledTotal,
     coreScore: core,
     skillScores: { reading, listening, writing, speaking },
-    skillCefr: resolvedSkillCefr,
+    skillCefr,
     borderlineElevated,
-    finalCefr,
+    finalCefr: lowestCefr(skillCefr),
+  };
+}
+
+/**
+ * CEFR profile for a diagnostic that did not assess every skill. The official
+ * 0-200 aggregate is intentionally absent: unassessed skills must not be
+ * invented as zero, because that would pin every partial placement to A1.
+ *
+ * @param {{ reading?: number, listening?: number, writing?: number, speaking?: number, core?: number }} scores
+ * @param {string[]} assessedSkills
+ * @returns {{
+ *   assessedSkills: string[],
+ *   skillScores: Record<string, number>,
+ *   skillCefr: Record<string, string>,
+ *   coreScore: number,
+ *   borderlineElevated: boolean,
+ *   provisional: true,
+ *   finalCefr: string
+ * }}
+ */
+function calculatePartialCefrProfile(scores, assessedSkills) {
+  const CEFR_SKILLS = ['reading', 'listening', 'writing', 'speaking'];
+
+  if (!Array.isArray(assessedSkills) || assessedSkills.length === 0) {
+    throw new TypeError('assessedSkills must be a non-empty array');
+  }
+
+  if (assessedSkills.some((skill) => !CEFR_SKILLS.includes(skill))) {
+    throw new TypeError(`assessedSkills must contain only: ${CEFR_SKILLS.join(', ')}`);
+  }
+
+  if (new Set(assessedSkills).size !== assessedSkills.length) {
+    throw new TypeError('assessedSkills must not contain duplicates');
+  }
+
+  const normalizedScores = {
+    reading: scores?.reading ?? 0,
+    listening: scores?.listening ?? 0,
+    writing: scores?.writing ?? 0,
+    speaking: scores?.speaking ?? 0,
+    core: scores?.core ?? 0,
+  };
+  const { skillCefr, borderlineElevated } = resolveSkillCefr(normalizedScores, assessedSkills);
+
+  return {
+    assessedSkills: [...assessedSkills],
+    skillScores: Object.fromEntries(
+      assessedSkills.map((skill) => [skill, normalizedScores[skill]])
+    ),
+    skillCefr,
+    coreScore: normalizedScores.core,
+    borderlineElevated,
+    provisional: true,
+    finalCefr: lowestCefr(skillCefr),
   };
 }
 
@@ -195,6 +262,7 @@ module.exports = {
   validateQuestionSubDoc,
   validateWritingWordCount,
   calculateCefrProfile,
+  calculatePartialCefrProfile,
   validateSpeakingTimerConfig,
   validateListeningPlaysLimit,
 };

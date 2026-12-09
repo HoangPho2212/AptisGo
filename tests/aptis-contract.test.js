@@ -4,6 +4,7 @@ const {
   validateQuestionSubDoc,
   validateWritingWordCount,
   calculateCefrProfile,
+  calculatePartialCefrProfile,
   validateSpeakingTimerConfig,
   validateListeningPlaysLimit,
 } = require('../contracts/JayContract');
@@ -219,4 +220,70 @@ test('Listening Audio Constraint: max 2 plays per track', () => {
   assert.equal(validateListeningPlaysLimit(1), true);
   assert.equal(validateListeningPlaysLimit(2), true);
   assert.equal(validateListeningPlaysLimit(3), false); // Rejected
+});
+
+test('Partial CEFR: resolves only the assessed skills and ignores ungraded ones', () => {
+  const result = calculatePartialCefrProfile(
+    { core: 40, reading: 42, listening: 36, writing: 0, speaking: 0 },
+    ['reading', 'listening']
+  );
+
+  assert.deepEqual(result.assessedSkills, ['reading', 'listening']);
+  assert.deepEqual(result.skillScores, { reading: 42, listening: 36 });
+  assert.deepEqual(result.skillCefr, { reading: 'B2', listening: 'B2' });
+  assert.equal(result.finalCefr, 'B2');
+  assert.equal(result.coreScore, 40);
+  assert.equal(result.borderlineElevated, true);
+  assert.equal(result.provisional, true);
+});
+
+test('Partial CEFR: the lowest assessed skill wins', () => {
+  const result = calculatePartialCefrProfile({ core: 0, reading: 50, listening: 30 }, [
+    'reading',
+    'listening',
+  ]);
+
+  assert.equal(result.skillCefr.reading, 'C1');
+  assert.equal(result.skillCefr.listening, 'A2');
+  assert.equal(result.finalCefr, 'A2');
+  assert.equal(result.borderlineElevated, false);
+});
+
+test('Partial CEFR: Core below 35 leaves a borderline assessed skill at B1', () => {
+  const below = calculatePartialCefrProfile({ core: 34, reading: 36, listening: 40 }, [
+    'reading',
+    'listening',
+  ]);
+  const atOrAbove = calculatePartialCefrProfile({ core: 35, reading: 36, listening: 40 }, [
+    'reading',
+    'listening',
+  ]);
+
+  assert.equal(below.skillCefr.reading, 'B1');
+  assert.equal(below.finalCefr, 'B1');
+  assert.equal(atOrAbove.skillCefr.reading, 'B2');
+  assert.equal(atOrAbove.finalCefr, 'B2');
+});
+
+test('Partial CEFR: a single assessed skill is a valid profile', () => {
+  const result = calculatePartialCefrProfile({ core: 50, listening: 20 }, ['listening']);
+
+  assert.deepEqual(result.assessedSkills, ['listening']);
+  assert.equal(result.skillCefr.listening, 'A2');
+  assert.equal(result.finalCefr, 'A2');
+});
+
+test('Partial CEFR: rejects an empty or unknown assessed-skill list', () => {
+  assert.throws(
+    () => calculatePartialCefrProfile({ core: 40, reading: 40 }, []),
+    /assessedSkills must be a non-empty array/
+  );
+  assert.throws(
+    () => calculatePartialCefrProfile({ core: 40, reading: 40 }, ['core']),
+    /assessedSkills must contain only/
+  );
+  assert.throws(
+    () => calculatePartialCefrProfile({ core: 40, reading: 40 }, ['reading', 'reading']),
+    /assessedSkills must not contain duplicates/
+  );
 });
