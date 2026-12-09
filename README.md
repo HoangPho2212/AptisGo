@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 4 - AG-402 placement marking and CEFR persistence complete.**
+> **Status: Sprint 4 - AG-403 test list endpoint complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -17,7 +17,9 @@ Aptis 0–200 scale and the Core module as a borderline modifier.
 > plus `StudyPlan` documents with embedded `dailyTasks`. The new
 > `GET /api/tests/placement` endpoint serves the newest published diagnostic to
 > students in one indexed MongoDB read, with hidden assessment answers and a
-> <500 ms integration check. `GET /api/tests/:id` serves any published test by
+> <500 ms integration check. `GET /api/tests` lists published papers as
+> answer-free summaries, newest first, filtered by `type` with `placement` as an
+> explicit alias of `diagnostic`. `GET /api/tests/:id` serves any published test by
 > id through the same answer-free question projection. The new
 > `POST /api/submissions` endpoint marks Core, Reading, and Listening
 > deterministically against the stored answer keys, stores the per-question
@@ -81,6 +83,7 @@ seed:demo` now builds a reproducible demo database from source: three role
 - [User roles](#user-roles)
 - [Authentication API](#authentication-api)
 - [Placement API](#placement-api)
+- [Test list API](#test-list-api)
 - [Test detail API](#test-detail-api)
 - [Submission API](#submission-api)
 - [Diagnostic evaluation](#diagnostic-evaluation)
@@ -290,6 +293,65 @@ curl http://localhost:5000/api/tests/placement \
 The integration suite seeds 50 questions, asserts exactly one `findOne` call,
 and requires the request to finish under 500 ms on local MongoDB (NFR01).
 
+## Test list API
+
+| Method | Path         | Access      | Success                           |
+| ------ | ------------ | ----------- | --------------------------------- |
+| `GET`  | `/api/tests` | Student JWT | `200` published test summary list |
+
+Lists every published test newest first (`createdAt` desc, then `_id` desc) as a
+summary, without the embedded questions. `type` is optional and accepts the
+canonical values `diagnostic`, `mock`, and `practice`; the ADS word `placement`
+is accepted as an explicit alias of `diagnostic`. Responses always use the
+canonical value. Lecturers and admins receive `403`; missing or invalid tokens
+receive `401`.
+
+```bash
+curl "http://localhost:5000/api/tests?type=mock" \
+  -H "Authorization: Bearer <student-token>"
+```
+
+```json
+{
+  "tests": [
+    {
+      "id": "6b18c0034ec3d013d176d5dc",
+      "title": "Mock Exam B2 (demo)",
+      "description": "Eight items covering every question renderer.",
+      "type": "mock",
+      "targetCefr": "B2",
+      "skillModules": ["core", "reading", "listening", "writing", "speaking"],
+      "durationMinutes": 40,
+      "questionCount": 8
+    }
+  ],
+  "count": 1
+}
+```
+
+The query loads only `questions._id` so `questionCount` is exact without
+transferring prompts or answer keys. `questions`, `correctAnswer`,
+`dropdownSets`, `isPublished`, `__v`, and timestamps are never returned.
+`count` always equals `tests.length`. An empty match, including an empty
+catalogue, is `200 { "tests": [], "count": 0 }`; it is not a `404`.
+
+An unknown, empty, or mixed-case `type` is rejected before the database call:
+
+```json
+{
+  "error": "Validation failed",
+  "details": [
+    "type must be one of: diagnostic, mock, practice (placement is an alias for diagnostic)"
+  ]
+}
+```
+
+A repeated parameter (`?type=mock&type=practice`) answers `400` with
+`details: ["type must be a single value"]`. The integration suite seeds
+published and unpublished papers across all three types, asserts one `Test.find`
+call, checks newest-first order, deep-scans the body for answer keys, and
+requires the request to finish under 500 ms (NFR01).
+
 ## Test detail API
 
 | Method | Path             | Access      | Success                                 |
@@ -334,8 +396,8 @@ Unpublished and unknown ids both answer `404 { "error": "Test not found" }`, so
 the route never discloses that a test exists but is hidden. `isPublished`,
 `__v`, and timestamps are internal and are never returned.
 
-`GET /api/tests/placement` is registered before `GET /api/tests/:id`, so
-`"placement"` is never parsed as an id.
+`GET /api/tests` and `GET /api/tests/placement` are registered before
+`GET /api/tests/:id`, so neither literal path is parsed as an id.
 
 The integration suite seeds one published and one unpublished test, asserts a
 single `Test.findOne` call, deep-scans the body for `correctAnswer`, and
@@ -698,8 +760,9 @@ is the end of a UTC day.
 | `/tests/:id` | `ProtectedRoute` (student only) | Timed mock exam with palette, two-play audio, auto-submit |
 
 All four screens use the shared `StudentShell` header, and the student workspace
-links to the first three as Step 1, Step 2, and Step 3. `/tests/:id` has no list
-endpoint yet, so it opens from a direct URL.
+links to the first three as Step 1, Step 2, and Step 3. `/tests/:id` still opens
+from a direct URL: `GET /api/tests` can list papers, but no picker screen
+consumes it yet.
 
 `/placement` renders one question at a time for `mcq_single`, `dropdown_match`,
 and `dropdown_cloze` items, keeps answers in an explicit `PlacementViewState`,
@@ -893,7 +956,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/controllers/goalController.js  # goal upsert + roadmap generation
 │   ├── src/controllers/studyPlanController.js # task completion + progress
 │   ├── src/controllers/submissionController.js # POST /api/submissions marking + placement CEFR
-│   ├── src/controllers/testController.js  # placement and test detail delivery
+│   ├── src/controllers/testController.js  # test list, placement, and detail delivery
 │   ├── src/middleware/authMiddleware.js   # verifyToken, authorizeRoles
 │   ├── src/middleware/errorHandler.js     # 404 + centralized error mapping
 │   ├── src/middleware/mongoSanitize.js    # Express 5 adapter for sanitization
@@ -907,7 +970,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/routes/goalRoutes.js     # /api/goals router
 │   ├── src/routes/studyPlanRoutes.js # /api/study-plans router
 │   ├── src/routes/submissionRoutes.js # /api/submissions router
-│   ├── src/routes/testRoutes.js     # /api/tests placement and detail router
+│   ├── src/routes/testRoutes.js     # /api/tests list, placement, and detail router
 │   ├── src/seeds/demoData.js        # demo accounts, question bank, deterministic ids
 │   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
@@ -922,6 +985,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/validators/objectIdValidator.js # shared 24-hex ObjectId Contract
 │   ├── src/validators/studyPlanValidator.js # task id and completion validation
 │   ├── src/validators/submissionValidator.js # body and per-question answer validation
+│   ├── src/validators/testListQueryValidator.js # list type filter and placement alias
 │   ├── eslint.config.js             # Node globals
 │   └── package.json
 ├── contracts/
@@ -955,7 +1019,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0026-autosave-buffer-and-submit-confirmation.md
 │   ├── #0027-submission-latency-profile.md
 │   ├── #0028-demo-seed-script.md
-│   └── #0029-placement-cefr-close.md
+│   ├── #0029-placement-cefr-close.md
+│   └── #0030-test-list-endpoint.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1000,6 +1065,10 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── submission-latency-profile.integration.test.js # opt-in NFR01 latency percentiles
 │   ├── support/
 │   │   └── latencyStats.js           # shared percentile helper for the profile
+│   ├── test-list-controller.test.js # list query, projection, summary, empty result
+│   ├── test-list-routes.test.js     # student-only guard, type 400, envelope, precedence
+│   ├── test-list-validator.test.js  # canonical types, placement alias, query shapes
+│   ├── test-list.integration.test.js # opt-in published/filter/order/one-query check
 │   ├── test-model.test.js           # Test schema, embedded questions, answer hiding
 │   ├── test-repository.integration.test.js  # opt-in embedded answer projection
 │   ├── user-model.test.js           # User schema, indexes, redaction
@@ -1147,7 +1216,8 @@ The mock paper covers all seven question types (`mcq_single`,
 `dropdown_match`, `dropdown_cloze`, `sentence_order`, `short_fields`,
 `essay_text`, `audio_record`), so every renderer can be demonstrated. Listening
 items point at `client/public/audio/demo-listening.wav`. The command prints the
-`/tests/:id` deep link for each paper; there is no test-list endpoint yet.
+`/tests/:id` deep link for each paper; `GET /api/tests` now also lists all three
+published papers, filtered by `type`.
 Goals, study plans, and submissions are intentionally not seeded.
 
 ### Run both applications
@@ -1280,6 +1350,9 @@ built with Vite for production.
 | ObjectId validator            | `node --test "tests/*.test.js"`                                                         | 24-hex accept, string-only rule, rejection of instance/buffer/non-hex values                                           |
 | Test detail controller        | `node --test "tests/*.test.js"`                                                         | `400` without a DB read, published-only filter, answer exclusion, `404`, `200`, allowlist serializer                   |
 | Test detail routes            | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, invalid id `400`, `/placement` precedence                                    |
+| Test list validator           | `node --test "tests/*.test.js"`                                                         | Optional type, canonical values, placement alias, unknown/empty/repeated rejection                                     |
+| Test list controller          | `node --test "tests/*.test.js"`                                                         | 400 before DB, published filter, alias mapping, projection, sort, summary, empty list                                  |
+| Test list routes              | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, type `400`, envelope, `/placement` + `/:id` precedence                       |
 | Diagnostic evaluation         | `node --test "tests/*.test.js"`                                                         | 0-50 validation, A1-C1 boundaries, Core modifier, lowest-skill resolution, partial placement mode                      |
 | Goal validator                | `node --test "tests/*.test.js"`                                                         | Deadline presence, certificate enum, cadence bounds, defaults                                                          |
 | Roadmap generator             | `node --test "tests/*.test.js"`                                                         | Date-only parsing, past/too-far rejection, remaining days, task rotation, caps                                         |
@@ -1329,6 +1402,7 @@ built with Vite for production.
 | Goal roadmap round-trip       | `MONGODB_TEST_URI=... node --test tests/goal-roadmap.integration.test.js`               | Goal upsert, remaining-day plans, task rotation, no duplicate days, past-deadline preservation                         |
 | Placement round-trip          | `MONGODB_TEST_URI=... node --test tests/placement.integration.test.js`                  | 50-question diagnostic, hidden answers, one query, <500 ms response (NFR01)                                            |
 | Test detail round-trip        | `MONGODB_TEST_URI=... node --test tests/test-detail.integration.test.js`                | Published test by id, unpublished/unknown `404`, hidden nested answers, one query, <500 ms                             |
+| Test list round-trip          | `MONGODB_TEST_URI=... node --test tests/test-list.integration.test.js`                  | Published-only list, type filter + alias, newest-first order, hidden answers, one query, <500 ms                       |
 | Submission marking round-trip | `MONGODB_TEST_URI=... node --test tests/submission-marking.integration.test.js`         | Mixed/objective attempts, stored details, deterministic retakes, one query, <500 ms (FR04/NFR01)                       |
 | Latency stats                 | `node --test tests/latency-stats.test.js`                                               | Nearest-rank p50/p90/p95/p99, single sample, unsorted input, fractional ms, empty/invalid rejection                    |
 | Submission latency profile    | `MONGODB_TEST_URI=... node --test tests/submission-latency-profile.integration.test.js` | 40 sequential + 5 VUs × 8 writes, full percentile report, one read per request, p95 < 500 ms gate (NFR01)              |
@@ -1420,6 +1494,7 @@ gitGraph
 | `design-log/#0027-submission-latency-profile.md`              | AG-308 NFR01 submission latency profile             |
 | `design-log/#0028-demo-seed-script.md`                        | AG-401 demo accounts and question-bank seed         |
 | `design-log/#0029-placement-cefr-close.md`                    | AG-402 placement marking and provisional CEFR       |
+| `design-log/#0030-test-list-endpoint.md`                      | AG-403 test list contract and placement alias       |
 
 ## Engineering rules
 
@@ -1463,6 +1538,7 @@ gitGraph
 - [x] AG-308 - NFR01 latency profile for `POST /api/submissions`
 - [x] AG-401 - Idempotent demo seed for accounts and the question bank
 - [x] AG-402 - Placement submission marking and provisional CEFR persistence
+- [x] AG-403 - Test list endpoint with type filtering
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline

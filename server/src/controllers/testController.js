@@ -1,5 +1,6 @@
 const Test = require('../models/Test');
 const { isObjectId } = require('../validators/objectIdValidator');
+const { validateTestListQuery } = require('../validators/testListQueryValidator');
 
 const PLACEMENT_NOT_FOUND = 'Placement test not found';
 const TEST_NOT_FOUND = 'Test not found';
@@ -11,6 +12,14 @@ const INVALID_IDENTIFIER = 'Invalid identifier';
  * even if the schema ever changes.
  */
 const TEST_DETAIL_PROJECTION = '-questions.correctAnswer -questions.dropdownSets.correctAnswer';
+
+/**
+ * The list never needs question content. Loading only `questions._id` keeps
+ * `questionCount` exact without transferring prompts or answer keys.
+ */
+const TEST_LIST_PROJECTION =
+  'title description type targetCefr skillModules durationMinutes questions._id';
+const TEST_LIST_SORT = Object.freeze({ createdAt: -1, _id: -1 });
 
 /**
  * @param {object} question
@@ -94,6 +103,57 @@ function serializeTest(test) {
 }
 
 /**
+ * One picker summary. Questions are counted but never copied, so the list
+ * cannot expose prompts, options, dropdown sets, or answer keys.
+ *
+ * @param {object} test
+ * @returns {object}
+ */
+function serializeTestSummary(test) {
+  const questions = test.questions ?? [];
+
+  return {
+    id: String(test._id),
+    title: test.title,
+    description: test.description ?? null,
+    type: test.type,
+    targetCefr: test.targetCefr,
+    skillModules: test.skillModules ?? [],
+    durationMinutes: test.durationMinutes,
+    questionCount: questions.length,
+  };
+}
+
+/**
+ * GET /api/tests?type=
+ *
+ * Lists published tests newest first. `type` is optional; the ADS "placement"
+ * word is accepted as an alias of the stored `diagnostic` enum.
+ *
+ * @param {import('express').Request} request
+ * @param {import('express').Response} response
+ * @returns {Promise<void>}
+ */
+async function listTests(request, response) {
+  const { value, errors } = validateTestListQuery(request.query);
+
+  if (errors.length > 0) {
+    return response.status(400).json({ error: 'Validation failed', details: errors });
+  }
+
+  const filter = { isPublished: true };
+
+  if (value.type !== null) {
+    filter.type = value.type;
+  }
+
+  const tests = await Test.find(filter).select(TEST_LIST_PROJECTION).sort(TEST_LIST_SORT).lean();
+  const payload = tests.map(serializeTestSummary);
+
+  return response.status(200).json({ tests: payload, count: payload.length });
+}
+
+/**
  * @param {import('express').Request} _request
  * @param {import('express').Response} response
  * @returns {Promise<void>}
@@ -142,9 +202,13 @@ async function getTestById(request, response) {
 }
 
 module.exports = {
+  TEST_LIST_PROJECTION,
+  TEST_LIST_SORT,
   getPlacementTest,
   getTestById,
+  listTests,
   serializePlacementTest,
   serializeQuestion,
   serializeTest,
+  serializeTestSummary,
 };
