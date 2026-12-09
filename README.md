@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 3 - AG-308 NFR01 latency profile complete.**
+> **Status: Sprint 4 - AG-401 demo seed complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -39,7 +39,11 @@ Aptis 0–200 scale and the Core module as a borderline modifier.
 > listening player capped at two plays per track, a debounced autosave buffer
 > with a confirmed submission step, a countdown, automatic submission at zero,
 > and the server's marked summary), driven by explicit `PlacementViewState`,
-> `GoalViewState`, `DashboardViewState`, and `ExamViewState` objects. The new `Submission` model
+> `GoalViewState`, `DashboardViewState`, and `ExamViewState` objects. `npm run
+seed:demo` now builds a reproducible demo database from source: three role
+> accounts, a six-item placement diagnostic, an eight-item B2 mock that exercises
+> every question renderer, and a four-item objective practice paper, upserted
+> with stable question ids so re-seeding never duplicates a paper. The new `Submission` model
 > stores one document
 > per attempt: a `details` array of per-question evaluations, `autoScore`,
 > `manualScore`, and `totalScore`, plus an
@@ -830,6 +834,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/routes/studyPlanRoutes.js # /api/study-plans router
 │   ├── src/routes/submissionRoutes.js # /api/submissions router
 │   ├── src/routes/testRoutes.js     # /api/tests placement and detail router
+│   ├── src/seeds/demoData.js        # demo accounts, question bank, deterministic ids
+│   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
 │   ├── src/services/diagnosticEvaluationService.js # CEFR mapping + user level
 │   ├── src/services/roadmapGenerator.js # remaining days + daily task rotation
@@ -904,6 +910,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── placement.integration.test.js # opt-in one-query <500 ms placement check
 │   ├── roadmap-generator.test.js    # deadline math and task rotation
 │   ├── scaffold.test.js             # AG-101 structure + manifest Contract
+│   ├── seed-demo-data.test.js       # demo data shapes, ids, CLI parsing, host guard
+│   ├── seed-demo.integration.test.js # opt-in double-run idempotency and cleanup
 │   ├── server-health.test.js        # /api/health and 404 Contract
 │   ├── study-plan-model.test.js     # StudyPlan schema and embedded daily tasks
 │   ├── study-plan-progress.test.js  # derived percent and point totals
@@ -1021,6 +1029,48 @@ JWT_EXPIRES_IN=1h
 The API also **fails fast** when `JWT_SECRET` is missing or shorter than 32
 characters.
 
+### Seed the demo database
+
+The repository ships an idempotent seed for the accounts and papers used in the
+demo. It upserts, never deletes, and refuses non-loopback hosts unless
+`--allow-remote` is passed.
+
+```bash
+# Windows — local MongoDB instead of the Atlas URI in server/.env
+$env:MONGODB_URI="mongodb://127.0.0.1:27017/aptis-go-demo"
+npm run seed:demo
+
+# see what would change without writing
+npm run seed:demo -- --dry-run
+
+# a shared cluster requires an explicit opt-in
+npm run seed:demo -- --allow-remote
+```
+
+| Account                 | Role       | Student id     |
+| ----------------------- | ---------- | -------------- |
+| `student@aptisgo.demo`  | `student`  | `STU-2026-001` |
+| `lecturer@aptisgo.demo` | `lecturer` | —              |
+| `admin@aptisgo.demo`    | `admin`    | —              |
+
+The default password is `Placement2026!`; set `DEMO_SEED_PASSWORD` to override
+it (8–72 bytes). Every run re-hashes and re-sets the three demo passwords, so a
+hand-edited account is repaired, while a placement result stored on the student
+is preserved. The plaintext is never stored in MongoDB.
+
+| Paper (all published)         | Type         | Target | Minutes | Items |
+| ----------------------------- | ------------ | ------ | ------- | ----- |
+| `Placement Diagnostic (demo)` | `diagnostic` | B2     | 25      | 6     |
+| `Mock Exam B2 (demo)`         | `mock`       | B2     | 40      | 8     |
+| `Practice Booster B1 (demo)`  | `practice`   | B1     | 20      | 4     |
+
+The mock paper covers all seven question types (`mcq_single`,
+`dropdown_match`, `dropdown_cloze`, `sentence_order`, `short_fields`,
+`essay_text`, `audio_record`), so every renderer can be demonstrated. Listening
+items point at `client/public/audio/demo-listening.wav`. The command prints the
+`/tests/:id` deep link for each paper; there is no test-list endpoint yet.
+Goals, study plans, and submissions are intentionally not seeded.
+
 ### Run both applications
 
 ```bash
@@ -1051,16 +1101,19 @@ npm --prefix client run build   # production SPA build to client/dist
 # NFR01 latency profile (needs a local MongoDB or Atlas)
 $env:MONGODB_TEST_URI="mongodb://127.0.0.1:27017/aptis-go-test"
 node --test tests/submission-latency-profile.integration.test.js
+
+# demo seed round-trip (same test database)
+node --test tests/seed-demo.integration.test.js
 ```
 
 Expected test result (database integration tests are skipped without
 `MONGODB_TEST_URI`):
 
 ```text
-ℹ tests 260
-ℹ pass 247
+ℹ tests 279
+ℹ pass 264
 ℹ fail 0
-ℹ skipped 13
+ℹ skipped 15
 ```
 
 The latency profile runs 40 sequential submissions plus 5 virtual users × 8
@@ -1200,6 +1253,8 @@ built with Vite for production.
 | Submission marking round-trip | `MONGODB_TEST_URI=... node --test tests/submission-marking.integration.test.js`         | Mixed/objective attempts, stored details, deterministic retakes, one query, <500 ms (FR04/NFR01)                         |
 | Latency stats                 | `node --test tests/latency-stats.test.js`                                               | Nearest-rank p50/p90/p95/p99, single sample, unsorted input, fractional ms, empty/invalid rejection                      |
 | Submission latency profile    | `MONGODB_TEST_URI=... node --test tests/submission-latency-profile.integration.test.js` | 40 sequential + 5 VUs × 8 writes, full percentile report, one read per request, p95 < 500 ms gate (NFR01)                |
+| Demo seed data                | `node --test tests/seed-demo-data.test.js`                                              | Account roles, question shapes, seven-type coverage, stable ids, CLI flags, loopback-host guard                          |
+| Demo seed round-trip          | `MONGODB_TEST_URI=... node --test tests/seed-demo.integration.test.js`                  | Double-run idempotency, bcrypt passwords, unchanged ids, no duplicate papers, dry-run writes nothing                     |
 | Diagnostic round-trip         | `MONGODB_TEST_URI=... node --test tests/diagnostic-evaluation.integration.test.js`      | `User.currentLevel` persistence, Core modifier, invalid-input non-mutation, 404 user                                     |
 | Task completion round-trip    | `MONGODB_TEST_URI=... node --test tests/study-plan-task-completion.integration.test.js` | Embedded flag persistence, plan/roadmap percentages, idempotent retry, cross-student `404`                               |
 
@@ -1284,6 +1339,7 @@ gitGraph
 | `design-log/#0025-listening-audio-player.md`                  | AG-306 two-play listening player and play counts    |
 | `design-log/#0026-autosave-buffer-and-submit-confirmation.md` | AG-307 autosave buffer and submit confirmation      |
 | `design-log/#0027-submission-latency-profile.md`              | AG-308 NFR01 submission latency profile             |
+| `design-log/#0028-demo-seed-script.md`                        | AG-401 demo accounts and question-bank seed         |
 
 ## Engineering rules
 
@@ -1325,6 +1381,7 @@ gitGraph
 - [x] AG-306 - Listening audio player with the official two-play limit
 - [x] AG-307 - Autosave buffer and pre-submission confirmation dialog
 - [x] AG-308 - NFR01 latency profile for `POST /api/submissions`
+- [x] AG-401 - Idempotent demo seed for accounts and the question bank
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
