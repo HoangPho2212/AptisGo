@@ -6,8 +6,10 @@ const {
   MIN_SCORE,
   MAX_SCORE,
   DiagnosticEvaluationError,
+  PLACEMENT_AUTO_SKILLS,
   validateDiagnosticScores,
   evaluateDiagnosticScores,
+  evaluatePlacementScores,
 } = require('../server/src/services/diagnosticEvaluationService');
 
 function makeScores(overrides = {}) {
@@ -167,4 +169,79 @@ test('diagnostic evaluator: returns the validated score object', () => {
   const input = makeScores({ core: 0, reading: 50, listening: 35, writing: 20, speaking: 48 });
 
   assert.deepEqual(validateDiagnosticScores(input), input);
+});
+
+test('placement evaluator: defaults to the receptive skills that placement can mark', () => {
+  assert.deepEqual(PLACEMENT_AUTO_SKILLS, ['reading', 'listening']);
+
+  const evaluation = evaluatePlacementScores({ core: 40, reading: 42, listening: 36 });
+
+  assert.deepEqual(evaluation.assessedSkills, ['reading', 'listening']);
+  assert.deepEqual(evaluation.unassessedSkills, ['writing', 'speaking']);
+  assert.deepEqual(evaluation.skillScores, { reading: 42, listening: 36 });
+  assert.deepEqual(evaluation.skillCefr, { reading: 'B2', listening: 'B2' });
+  assert.equal(evaluation.finalCefr, 'B2');
+  assert.equal(evaluation.borderlineElevated, true);
+  assert.equal(evaluation.provisional, true);
+  assert.equal(evaluation.scaledTotal, undefined);
+});
+
+test('placement evaluator: uses only the skills that exist in the diagnostic', () => {
+  const evaluation = evaluatePlacementScores({ core: 50, reading: 0, listening: 36 }, [
+    'listening',
+  ]);
+
+  assert.deepEqual(evaluation.assessedSkills, ['listening']);
+  assert.equal(evaluation.skillCefr.listening, 'B2');
+  assert.equal(evaluation.finalCefr, 'B2');
+});
+
+test('placement evaluator: rejects invalid scores without clamping', () => {
+  for (const value of [-1, 51]) {
+    assert.throws(
+      () => evaluatePlacementScores({ core: 40, reading: value, listening: 40 }),
+      (error) =>
+        error instanceof DiagnosticEvaluationError &&
+        error.statusCode === 400 &&
+        error.message === 'scores.reading must be between 0 and 50'
+    );
+  }
+
+  for (const value of ['40', NaN, Infinity]) {
+    assert.throws(
+      () => evaluatePlacementScores({ core: 40, reading: value, listening: 40 }),
+      (error) =>
+        error instanceof DiagnosticEvaluationError &&
+        error.statusCode === 400 &&
+        error.message === 'scores.reading must be a finite number'
+    );
+  }
+
+  assert.throws(
+    () => evaluatePlacementScores({ reading: 40, listening: 40 }),
+    (error) =>
+      error instanceof DiagnosticEvaluationError &&
+      error.statusCode === 400 &&
+      error.message === 'scores.core must be a finite number'
+  );
+});
+
+test('placement evaluator: refuses a diagnostic with no assessable skill', () => {
+  assert.throws(
+    () => evaluatePlacementScores({ core: 40, reading: 40, listening: 40 }, []),
+    (error) =>
+      error instanceof DiagnosticEvaluationError &&
+      error.statusCode === 422 &&
+      /no assessable/i.test(error.message)
+  );
+});
+
+test('placement evaluator: rejects an unknown assessed skill', () => {
+  assert.throws(
+    () => evaluatePlacementScores({ core: 40, reading: 40, listening: 40 }, ['core']),
+    (error) =>
+      error instanceof DiagnosticEvaluationError &&
+      error.statusCode === 400 &&
+      /assessedSkills/i.test(error.message)
+  );
 });

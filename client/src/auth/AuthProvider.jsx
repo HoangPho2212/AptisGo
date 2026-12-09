@@ -61,6 +61,24 @@ export default function AuthProvider({ children }) {
     setSession(null);
   }, []);
 
+  const updateUser = useCallback((patch) => {
+    if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new TypeError('updateUser expects a plain object');
+    }
+
+    setSession((current) => {
+      if (!current) {
+        return current;
+      }
+
+      const next = { ...current, user: { ...current.user, ...patch } };
+
+      saveSession(next);
+
+      return next;
+    });
+  }, []);
+
   const value = useMemo(
     () => ({
       session,
@@ -71,8 +89,9 @@ export default function AuthProvider({ children }) {
       login,
       register,
       logout,
+      updateUser,
     }),
-    [session, login, register, logout]
+    [session, login, register, logout, updateUser]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

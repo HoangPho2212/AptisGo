@@ -7,6 +7,7 @@ const User = require('../server/src/models/User');
 const {
   DiagnosticEvaluationError,
   evaluateDiagnosticForUser,
+  evaluatePlacementForUser,
 } = require('../server/src/services/diagnosticEvaluationService');
 
 const serverRequire = createRequire(require.resolve('../server/package.json'));
@@ -91,6 +92,80 @@ test(
 
     await assert.rejects(
       () => evaluateDiagnosticForUser(new mongoose.Types.ObjectId(), makeScores()),
+      (error) =>
+        error instanceof DiagnosticEvaluationError &&
+        error.statusCode === 404 &&
+        error.message === 'User not found'
+    );
+  }
+);
+
+test(
+  'Placement evaluation persists a provisional level from the assessed skills',
+  { skip: skipReason },
+  async (t) => {
+    const email = `${EMAIL_PREFIX}placement-${Date.now()}@aptis-go.test`;
+    let user;
+
+    await connectDatabase({ uri: testUri, options: { maxPoolSize: 2, minPoolSize: 0 } });
+
+    t.after(async () => {
+      if (user) {
+        await User.deleteOne({ _id: user._id });
+      }
+      await disconnectDatabase();
+    });
+
+    user = await User.create({
+      name: 'Placement Student',
+      email,
+      password: 'Placement2026!',
+    });
+
+    assert.equal(user.currentLevel, 'UNTESTED');
+
+    const b2 = await evaluatePlacementForUser(user._id, {
+      core: 40,
+      reading: 42,
+      listening: 36,
+    });
+
+    assert.equal(b2.evaluation.finalCefr, 'B2');
+    assert.equal(b2.evaluation.provisional, true);
+    assert.deepEqual(b2.evaluation.assessedSkills, ['reading', 'listening']);
+    assert.deepEqual(b2.evaluation.unassessedSkills, ['writing', 'speaking']);
+    assert.equal(b2.user.currentLevel, 'B2');
+    assert.equal(b2.user.password, undefined);
+
+    const persisted = await User.findById(user._id);
+    assert.equal(persisted.currentLevel, 'B2');
+
+    const a2 = await evaluatePlacementForUser(user._id, { core: 10, reading: 30, listening: 25 }, [
+      'reading',
+      'listening',
+    ]);
+
+    assert.equal(a2.evaluation.finalCefr, 'A2');
+    assert.equal(a2.user.currentLevel, 'A2');
+    assert.equal((await User.findById(user._id)).currentLevel, 'A2');
+
+    await assert.rejects(
+      () => evaluatePlacementForUser(user._id, { core: 40, reading: 40, listening: 40 }, []),
+      (error) =>
+        error instanceof DiagnosticEvaluationError &&
+        error.statusCode === 422 &&
+        /no assessable/i.test(error.message)
+    );
+
+    assert.equal((await User.findById(user._id)).currentLevel, 'A2');
+
+    await assert.rejects(
+      () =>
+        evaluatePlacementForUser(new mongoose.Types.ObjectId(), {
+          core: 40,
+          reading: 40,
+          listening: 40,
+        }),
       (error) =>
         error instanceof DiagnosticEvaluationError &&
         error.statusCode === 404 &&

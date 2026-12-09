@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 
 const Test = require('../server/src/models/Test');
 const Submission = require('../server/src/models/Submission');
+const User = require('../server/src/models/User');
 const { createSubmission } = require('../server/src/controllers/submissionController');
 
 const STUDENT_ID = '507f1f77bcf86cd7994390c0';
@@ -41,6 +42,64 @@ const VALID_BODY = {
   answers: [
     { questionId: MCQ_ID, submittedAnswer: 1 },
     { questionId: ESSAY_ID, submittedAnswer: 'An essay about the library.' },
+  ],
+};
+
+const DIAGNOSTIC_TEST = {
+  _id: TEST_ID,
+  title: 'Placement Diagnostic (demo)',
+  type: 'diagnostic',
+  questions: [
+    {
+      _id: MCQ_ID,
+      skill: 'core',
+      part: 1,
+      questionType: 'mcq_single',
+      prompt: 'Choose.',
+      options: ['a', 'b', 'c'],
+      correctAnswer: 'b',
+    },
+    {
+      _id: '507f1f77bcf86cd7994390c6',
+      skill: 'reading',
+      part: 1,
+      questionType: 'dropdown_cloze',
+      prompt: 'Complete the gaps.',
+      dropdownSets: [
+        {
+          _id: '507f1f77bcf86cd7994390c7',
+          prompt: 'Gap 1',
+          options: ['opens', 'closes'],
+          correctAnswer: 'opens',
+        },
+      ],
+    },
+    {
+      _id: '507f1f77bcf86cd7994390c8',
+      skill: 'listening',
+      part: 1,
+      questionType: 'mcq_single',
+      prompt: 'Where?',
+      options: ['bank', 'station'],
+      correctAnswer: 'station',
+    },
+    {
+      _id: ESSAY_ID,
+      skill: 'writing',
+      part: 1,
+      questionType: 'essay_text',
+      prompt: 'Write a message.',
+    },
+  ],
+};
+
+const DIAGNOSTIC_BODY = {
+  testId: TEST_ID,
+  answers: [
+    { questionId: MCQ_ID, submittedAnswer: 1 },
+    { questionId: '507f1f77bcf86cd7994390c6', submittedAnswer: { '507f1f77bcf86cd7994390c7': 0 } },
+    { questionId: '507f1f77bcf86cd7994390c8', submittedAnswer: 1 },
+    { questionId: ESSAY_ID, submittedAnswer: 'A short message to the tutor.' },
   ],
 };
 
@@ -100,6 +159,27 @@ function stubCreate() {
   return calls;
 }
 
+function stubUserUpdate(currentLevel = 'C1') {
+  const calls = { filter: null, update: null, options: null, count: 0 };
+
+  User.findByIdAndUpdate = async (filter, update, options) => {
+    calls.count += 1;
+    calls.filter = filter;
+    calls.update = update;
+    calls.options = options;
+
+    return {
+      _id: STUDENT_ID,
+      currentLevel,
+      toJSON() {
+        return { id: STUDENT_ID, currentLevel };
+      },
+    };
+  };
+
+  return calls;
+}
+
 function requestFor(body) {
   return { user: { id: STUDENT_ID, role: 'student' }, body };
 }
@@ -107,12 +187,14 @@ function requestFor(body) {
 async function withStubs(run) {
   const originalFindOne = Test.findOne;
   const originalCreate = Submission.create;
+  const originalUserUpdate = User.findByIdAndUpdate;
 
   try {
     return await run();
   } finally {
     Test.findOne = originalFindOne;
     Submission.create = originalCreate;
+    User.findByIdAndUpdate = originalUserUpdate;
   }
 }
 
@@ -170,12 +252,14 @@ test('createSubmission persists the deterministic result and returns a summary',
   await withStubs(async () => {
     stubFindOne(STORED_TEST);
     const created = stubCreate();
+    const userUpdate = stubUserUpdate();
 
     const response = createResponse();
     await createSubmission(requestFor(VALID_BODY), response);
 
     assert.equal(response.statusCode, 201);
     assert.equal(created.count, 1);
+    assert.equal(userUpdate.count, 0, 'a mock must not change the CEFR baseline');
 
     const payload = created.payload;
     assert.equal(payload.student, STUDENT_ID);
@@ -205,7 +289,70 @@ test('createSubmission persists the deterministic result and returns a summary',
     assert.deepEqual(response.body.skillScores, payload.skillScores);
     assert.equal(response.body.questionCount, 2);
     assert.equal(response.body.answeredCount, 2);
+    assert.equal(response.body.cefr, null);
+    assert.equal(response.body.currentLevel, null);
     assert.equal(response.body.createdAt, '2026-11-22T13:45:00.000Z');
     assert.equal(JSON.stringify(response.body).includes('correctAnswer'), false);
+  });
+});
+
+test('createSubmission evaluates a diagnostic and persists the provisional CEFR', async () => {
+  await withStubs(async () => {
+    stubFindOne(DIAGNOSTIC_TEST);
+    const created = stubCreate();
+    const userUpdate = stubUserUpdate('C1');
+
+    const response = createResponse();
+    await createSubmission(requestFor(DIAGNOSTIC_BODY), response);
+
+    assert.equal(response.statusCode, 201);
+    assert.equal(created.count, 1);
+    assert.equal(userUpdate.count, 1);
+    assert.equal(userUpdate.filter, STUDENT_ID);
+    assert.deepEqual(userUpdate.update, { $set: { currentLevel: 'C1' } });
+    assert.equal(userUpdate.options.returnDocument, 'after');
+    assert.equal(userUpdate.options.runValidators, true);
+
+    assert.equal(created.payload.status, 'pending_review');
+    assert.equal(created.payload.skillScores.core, 50);
+    assert.equal(created.payload.skillScores.reading, 50);
+    assert.equal(created.payload.skillScores.listening, 50);
+    assert.equal(created.payload.skillScores.writing, null);
+
+    assert.equal(response.body.cefr.finalCefr, 'C1');
+    assert.equal(response.body.cefr.provisional, true);
+    assert.deepEqual(response.body.cefr.assessedSkills, ['reading', 'listening']);
+    assert.deepEqual(response.body.cefr.unassessedSkills, ['writing', 'speaking']);
+    assert.equal(response.body.cefr.coreScore, 50);
+    assert.equal(response.body.currentLevel, 'C1');
+    assert.equal(response.body.status, 'pending_review');
+    assert.equal(JSON.stringify(response.body).includes('correctAnswer'), false);
+    assert.equal(JSON.stringify(response.body).includes('opens'), false);
+  });
+});
+
+test('createSubmission does not persist a baseline when the diagnostic has nothing assessable', async () => {
+  await withStubs(async () => {
+    stubFindOne({
+      _id: TEST_ID,
+      title: 'Core only placement',
+      type: 'diagnostic',
+      questions: [DIAGNOSTIC_TEST.questions[0]],
+    });
+    const created = stubCreate();
+    const userUpdate = stubUserUpdate();
+
+    const response = createResponse();
+    await assert.rejects(
+      () =>
+        createSubmission(
+          requestFor({ testId: TEST_ID, answers: [{ questionId: MCQ_ID, submittedAnswer: 1 }] }),
+          response
+        ),
+      (error) => error.statusCode === 422 && /no assessable/i.test(error.message)
+    );
+
+    assert.equal(created.count, 0);
+    assert.equal(userUpdate.count, 0);
   });
 });

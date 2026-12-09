@@ -8,3 +8,14 @@ export async function fetchPlacementTest() {
 
   return data;
 }
+
+/**
+ * @param {string} testId
+ * @param {Array<{ questionId: string, submittedAnswer: unknown }>} answers
+ * @returns {Promise<object>} the marked submission, including `cefr`
+ */
+export async function submitPlacement(testId, answers) {
+  const { data } = await apiClient.post('/api/submissions', { testId, answers });
+
+  return data;
+}

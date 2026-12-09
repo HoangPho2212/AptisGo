@@ -1,6 +1,10 @@
 const Submission = require('../models/Submission');
 const Test = require('../models/Test');
 const {
+  PLACEMENT_AUTO_SKILLS,
+  evaluatePlacementForUser,
+} = require('../services/diagnosticEvaluationService');
+const {
   validateAnswersForTest,
   validateSubmissionBody,
 } = require('../validators/submissionValidator');
@@ -35,9 +39,10 @@ function isAnswered(detail) {
 /**
  * @param {import('mongoose').Document} submission
  * @param {object} test
+ * @param {{ evaluation: object, user: object } | null} [placement]
  * @returns {object}
  */
-function serializeSubmission(submission, test) {
+function serializeSubmission(submission, test, placement = null) {
   const details = submission.details ?? [];
 
   return {
@@ -58,6 +63,8 @@ function serializeSubmission(submission, test) {
       writing: submission.skillScores.writing,
       speaking: submission.skillScores.speaking,
     },
+    cefr: placement?.evaluation ?? null,
+    currentLevel: placement?.user?.currentLevel ?? null,
     questionCount: test.questions?.length ?? 0,
     answeredCount: details.filter(isAnswered).length,
     createdAt: new Date(submission.createdAt).toISOString(),
@@ -96,6 +103,20 @@ async function createSubmission(request, response) {
   }
 
   const result = markSubmission(test, answers.value);
+  const placement =
+    test.type === 'diagnostic'
+      ? await evaluatePlacementForUser(
+          request.user.id,
+          {
+            core: result.skillScores.core,
+            reading: result.skillScores.reading,
+            listening: result.skillScores.listening,
+          },
+          PLACEMENT_AUTO_SKILLS.filter((skill) =>
+            (test.questions ?? []).some((question) => question.skill === skill)
+          )
+        )
+      : null;
 
   const submission = await Submission.create({
     student: request.user.id,
@@ -108,7 +129,7 @@ async function createSubmission(request, response) {
     details: result.details,
   });
 
-  return response.status(201).json(serializeSubmission(submission, test));
+  return response.status(201).json(serializeSubmission(submission, test, placement));
 }
 
 module.exports = {
