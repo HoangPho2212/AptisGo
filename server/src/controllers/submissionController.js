@@ -1,5 +1,6 @@
 const Submission = require('../models/Submission');
 const Test = require('../models/Test');
+const { PUBLIC_AUDIO_PATH } = require('../config/audioUpload');
 const {
   PLACEMENT_AUTO_SKILLS,
   evaluatePlacementForUser,
@@ -12,6 +13,7 @@ const { markSubmission } = require('../services/autoMarkingService');
 
 const TEST_NOT_FOUND = 'Test not found';
 const VALIDATION_FAILED = 'Validation failed';
+const AUDIO_FILE_REQUIRED = 'audio file is required';
 const ANSWER_KEY_PROJECTION = '+questions.correctAnswer +questions.dropdownSets.correctAnswer';
 
 /**
@@ -132,8 +134,28 @@ async function createSubmission(request, response) {
   return response.status(201).json(serializeSubmission(submission, test, placement));
 }
 
+/**
+ * POST /api/submissions/upload-audio
+ *
+ * The file has already passed the MIME allowlist and the 10 MB limit in
+ * `audioUploadSingle`, so this handler only reports the stored URL.
+ *
+ * @param {import('express').Request} request
+ * @param {import('express').Response} response
+ * @returns {void}
+ */
+function uploadAudio(request, response) {
+  if (!request.file) {
+    return response.status(400).json({ error: VALIDATION_FAILED, details: [AUDIO_FILE_REQUIRED] });
+  }
+
+  return response.status(201).json({ mediaUrl: `${PUBLIC_AUDIO_PATH}/${request.file.filename}` });
+}
+
 module.exports = {
   ANSWER_KEY_PROJECTION,
+  AUDIO_FILE_REQUIRED,
   createSubmission,
   serializeSubmission,
+  uploadAudio,
 };

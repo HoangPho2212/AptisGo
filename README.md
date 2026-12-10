@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 4 - AG-403 test list endpoint complete.**
+> **Status: Sprint 4 - AG-404 audio upload endpoint complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -71,8 +71,10 @@ seed:demo` now builds a reproducible demo database from source: three role
 > `ProtectedRoute`. Jest controller tests and a runnable Postman collection now
 > cover TC01–TC03. `questions.correctAnswer` and
 > `questions.dropdownSets.correctAnswer` use `select: false`, so default reads
-> omit assessment answers. Submission routes, the marking pipeline, and the
-> domain workspace arrive next.
+> omit assessment answers. Submission routes and the marking pipeline now exist.
+> `POST /api/submissions/upload-audio` stores one MP3/WebM recording (10 MB cap)
+> on local disk and returns the `/uploads/audio/...` URL that the submission
+> Contract accepts; the client recorder and the lecturer review flow remain.
 
 ---
 
@@ -86,6 +88,7 @@ seed:demo` now builds a reproducible demo database from source: three role
 - [Test list API](#test-list-api)
 - [Test detail API](#test-detail-api)
 - [Submission API](#submission-api)
+- [Audio upload API](#audio-upload-api)
 - [Diagnostic evaluation](#diagnostic-evaluation)
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
@@ -528,6 +531,71 @@ seeds a mixed test, asserts exactly one `Test.findOne` call, checks the stored
 details, retakes the same payload for deterministic scores, and requires the
 request to finish under 500 ms (NFR01).
 
+## Audio upload API
+
+| Method | Path                                | Access      | Success                      |
+| ------ | ----------------------------------- | ----------- | ---------------------------- |
+| `POST` | `/api/submissions/upload-audio`     | Student JWT | `201 { "mediaUrl": "/..." }` |
+| `GET`  | `/uploads/audio/<uuid>.<mp3\|webm>` | Public      | `200` stored recording bytes |
+
+The upload endpoint is the FR05 prerequisite: the student records a Speaking
+answer, uploads it once, and puts the returned `mediaUrl` into the existing
+JSON submission. It is stateless and writes nothing to MongoDB.
+
+```bash
+curl -X POST http://localhost:5000/api/submissions/upload-audio \
+  -H "Authorization: Bearer <student-token>" \
+  -F "audio=@answer.webm;type=audio/webm"
+```
+
+```json
+{ "mediaUrl": "/uploads/audio/3f0c3a2e-1b6c-4f1f-9c2a-0d5e7a8b9c10.webm" }
+```
+
+Contract:
+
+| Rule               | Value                                                   |
+| ------------------ | ------------------------------------------------------- |
+| Multipart field    | exactly one `audio` file                                |
+| Accepted base MIME | `audio/mpeg`, `audio/mp3` (alias), `audio/webm`         |
+| MIME parameters    | ignored, so `audio/webm;codecs=opus` is accepted        |
+| Maximum file size  | `10,485,760` bytes (10 MB, inclusive)                   |
+| Stored name        | `<uuid v4>.<mp3\|webm>`, generated server-side          |
+| Public URL         | `/uploads/audio/<uuid>.<ext>`                           |
+| Response body      | exactly `{ "mediaUrl": "/uploads/audio/<uuid>.<ext>" }` |
+
+`originalname` is never used for the path or the response, so
+`../../etc/passwd.mp3` and `C:\Windows\evil.mp3` are stored as random
+`/uploads/audio/<uuid>.mp3` names. Files live under `AUDIO_UPLOAD_DIR`
+(default `server/uploads/audio`, gitignored) and are served by an
+`express.static` mount with `index: false`, `dotfiles: deny`, immutable caching,
+`X-Content-Type-Options: nosniff`, and a scoped
+`Cross-Origin-Resource-Policy: cross-origin` so the Vite origin can play them.
+
+Failures:
+
+| Status | Body                                                                                         | When              |
+| ------ | -------------------------------------------------------------------------------------------- | ----------------- |
+| `400`  | `{ "error": "Validation failed", "details": ["audio file is required"] }`                    | no `audio` part   |
+| `400`  | `{ "error": "Validation failed", "details": ["audio must be an MP3 or WebM file"] }`         | unsupported MIME  |
+| `400`  | `{ "error": "Validation failed", "details": ["unexpected file field \"file\""] }`            | wrong field name  |
+| `400`  | `{ "error": "Validation failed", "details": ["audio must be uploaded one file at a time"] }` | two files         |
+| `401`  | `{ "error": "Authentication required" }`                                                     | missing token     |
+| `403`  | `{ "error": "Forbidden" }`                                                                   | lecturer or admin |
+| `413`  | `{ "error": "Audio file must not exceed 10MB" }`                                             | file over the cap |
+
+The `413` message matches the STP TC06 client string, so either layer can show
+it unchanged. A rejected MIME is blocked before anything is written, and Multer
+removes the first file when a later limit aborts the request. The tests assert
+both: a rejected request leaves the upload directory empty, and the exact
+10,485,760-byte boundary is accepted.
+
+Recordings are public capability URLs: the 128-bit UUID makes them unguessable,
+but anyone holding the URL can play the file. That keeps the lecturer player
+simple before a submission/ownership link exists. Orphaned files from abandoned
+attempts are not swept in this ticket; the client recorder and the review flow
+are separate FR05 work.
+
 ## Diagnostic evaluation
 
 `server/src/services/diagnosticEvaluationService.js` maps validated raw scores
@@ -899,8 +967,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 - **Frontend (`client/`):** React 19.3, React Router 7, Axios 1.21, Vite 8.3,
   TailwindCSS 4.3 (CSS-first), ESLint 10 flat config, Prettier 3.
 - **Backend (`server/`):** Node.js ≥ 20.19, Express 5.3, Helmet, CORS, dotenv,
-  jsonwebtoken 9 (HS256), bcryptjs cost 12, express-mongo-sanitize 2.2, ESLint
-  10, Prettier 3.
+  multer 2.5, jsonwebtoken 9 (HS256), bcryptjs cost 12,
+  express-mongo-sanitize 2.2, ESLint 10, Prettier 3.
 - **Database:** MongoDB Atlas via Mongoose 9 with an explicit connection pool
   (max 10 / min 2, 5 s server selection, 30 s idle recycling).
 - **Tests:** Node.js built-in `node:test` for the API, Jest 30 for
@@ -909,7 +977,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 
 **Planned (see the SAD and ADS documents):**
 
-- Multer uploads, React Query, MediaRecorder API, and the domain workspace.
+- React Query, the MediaRecorder API, and the domain workspace.
 
 ## Repository layout
 
@@ -948,17 +1016,18 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── vite.config.js               # React + Tailwind plugins, /api proxy
 │   └── package.json
 ├── server/                          # Express API (CommonJS)
-│   ├── src/app.js                   # Exported app: health, auth, goals, plans, submissions, tests
+│   ├── src/app.js                   # Exported app: health, uploads, auth, goals, plans, submissions, tests
 │   ├── src/server.js                # Validate config, connect DB, listen
+│   ├── src/config/audioUpload.js    # Multer storage, MIME allowlist, 10 MB cap, UUID names
 │   ├── src/config/auth.js           # JWT secret/issuer/audience Contract
 │   ├── src/config/database.js       # Atlas URI + pool Contract
 │   ├── src/controllers/authController.js  # register, login
 │   ├── src/controllers/goalController.js  # goal upsert + roadmap generation
 │   ├── src/controllers/studyPlanController.js # task completion + progress
-│   ├── src/controllers/submissionController.js # POST /api/submissions marking + placement CEFR
+│   ├── src/controllers/submissionController.js # POST /api/submissions marking + audio upload
 │   ├── src/controllers/testController.js  # test list, placement, and detail delivery
 │   ├── src/middleware/authMiddleware.js   # verifyToken, authorizeRoles
-│   ├── src/middleware/errorHandler.js     # 404 + centralized error mapping
+│   ├── src/middleware/errorHandler.js     # 404 + centralized error mapping (incl. multer)
 │   ├── src/middleware/mongoSanitize.js    # Express 5 adapter for sanitization
 │   ├── src/models/Goal.js           # Target certificate and deadline
 │   ├── src/models/Question.js       # Embedded question schema and enums
@@ -969,7 +1038,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/routes/authRoutes.js     # /api/auth router
 │   ├── src/routes/goalRoutes.js     # /api/goals router
 │   ├── src/routes/studyPlanRoutes.js # /api/study-plans router
-│   ├── src/routes/submissionRoutes.js # /api/submissions router
+│   ├── src/routes/submissionRoutes.js # /api/submissions upload + create router
 │   ├── src/routes/testRoutes.js     # /api/tests list, placement, and detail router
 │   ├── src/seeds/demoData.js        # demo accounts, question bank, deterministic ids
 │   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
@@ -986,6 +1055,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/validators/studyPlanValidator.js # task id and completion validation
 │   ├── src/validators/submissionValidator.js # body and per-question answer validation
 │   ├── src/validators/testListQueryValidator.js # list type filter and placement alias
+│   ├── uploads/audio/                # runtime recordings (gitignored)
 │   ├── eslint.config.js             # Node globals
 │   └── package.json
 ├── contracts/
@@ -1020,7 +1090,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0027-submission-latency-profile.md
 │   ├── #0028-demo-seed-script.md
 │   ├── #0029-placement-cefr-close.md
-│   └── #0030-test-list-endpoint.md
+│   ├── #0030-test-list-endpoint.md
+│   └── #0031-audio-upload-endpoint.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1030,6 +1101,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   └── prototype.html               # Interactive clickable prototype
 ├── tests/
 │   ├── aptis-contract.test.js       # Aptis domain Contract suite
+│   ├── audio-upload-config.test.js  # 10 MB cap, MIME allowlist, UUID filenames
+│   ├── audio-upload-routes.test.js  # multipart guard, size/MIME boundary, static serving
 │   ├── auth-middleware.test.js      # verifyToken + authorizeRoles Contract
 │   ├── auth-routes.test.js          # /api/auth 400 Contract without a DB
 │   ├── auth-validator.test.js       # register/login validation matrix
@@ -1176,6 +1249,16 @@ JWT_EXPIRES_IN=1h
 
 The API also **fails fast** when `JWT_SECRET` is missing or shorter than 32
 characters.
+
+Uploaded recordings are written to `server/uploads/audio` by default. Override
+the location with `AUDIO_UPLOAD_DIR` (absolute or relative to the process cwd):
+
+```text
+AUDIO_UPLOAD_DIR=E:\aptis-go-uploads\audio
+```
+
+The directory is created on the first upload, is gitignored, and is served at
+`/uploads/audio/...`. The API does not need it to exist at boot.
 
 ### Seed the demo database
 
@@ -1376,6 +1459,8 @@ built with Vite for production.
 | RBAC middleware               | `node --test "tests/*.test.js"`                                                         | Bearer parsing, invalid/expired tokens, role allow/deny, 401/403 Contracts, config errors                              |
 | NoSQL sanitizer               | `node --test "tests/*.test.js"`                                                         | Operator/dotted-key rewriting, nested body data, Express 5 compatibility, ordinary requests                            |
 | Error handler                 | `node --test "tests/*.test.js"`                                                         | JSON parse, payload limit, validation, cast, duplicate key, generic 500, headersSent, 404 Contract                     |
+| Audio upload config           | `node --test "tests/*.test.js"`                                                         | 10 MB cap, MIME normalization/alias, UUID filenames, env-resolved directory                                            |
+| Audio upload routes           | `node --test "tests/*.test.js"`                                                         | Student guard, 400/403/413 Contracts, 10 MB boundary, unsafe names, static type/CORP                                   |
 | Auth validation               | `npm run test:ui`                                                                       | Any-email acceptance, password/student-ID bounds, role and consent rules                                               |
 | Auth portal                   | `npm run test:ui`                                                                       | `/login`, `/register`, role mismatch, API calls, session save, redirects, sign out                                     |
 | Axios client                  | `npm run test:ui`                                                                       | Bearer request header, 401 session clearing, server/network `ApiError` normalization                                   |
@@ -1495,6 +1580,7 @@ gitGraph
 | `design-log/#0028-demo-seed-script.md`                        | AG-401 demo accounts and question-bank seed         |
 | `design-log/#0029-placement-cefr-close.md`                    | AG-402 placement marking and provisional CEFR       |
 | `design-log/#0030-test-list-endpoint.md`                      | AG-403 test list contract and placement alias       |
+| `design-log/#0031-audio-upload-endpoint.md`                   | AG-404 Multer audio upload and 10 MB cap            |
 
 ## Engineering rules
 
@@ -1539,6 +1625,7 @@ gitGraph
 - [x] AG-401 - Idempotent demo seed for accounts and the question bank
 - [x] AG-402 - Placement submission marking and provisional CEFR persistence
 - [x] AG-403 - Test list endpoint with type filtering
+- [x] AG-404 - Multer audio upload endpoint (MP3/WebM, 10 MB)
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline

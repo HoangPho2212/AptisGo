@@ -7,8 +7,11 @@ const serverRequire = createRequire(require.resolve('../server/package.json'));
 const mongoose = serverRequire('mongoose');
 
 const { notFoundHandler, errorHandler } = require('../server/src/middleware/errorHandler');
+const { AudioUploadError } = require('../server/src/config/audioUpload');
 const app = require('../server/src/app');
 const User = require('../server/src/models/User');
+
+const multer = serverRequire('multer');
 
 function createResponse() {
   return {
@@ -55,6 +58,45 @@ function silenceConsoleError(t) {
     console.error = original;
   });
 }
+
+test('errorHandler maps multer size errors to the TC06 413 message', () => {
+  const error = new multer.MulterError('LIMIT_FILE_SIZE', 'audio');
+  const response = createResponse();
+
+  errorHandler(error, {}, response, createNext());
+
+  assert.equal(response.statusCode, 413);
+  assert.deepEqual(response.body, { error: 'Audio file must not exceed 10MB' });
+});
+
+test('errorHandler maps multer field and count errors to 400 validation details', () => {
+  for (const [code, field, detail] of [
+    ['LIMIT_FILE_COUNT', 'audio', 'audio must be uploaded one file at a time'],
+    ['LIMIT_UNEXPECTED_FILE', 'file', 'unexpected file field "file"'],
+  ]) {
+    const response = createResponse();
+    errorHandler(new multer.MulterError(code, field), {}, response, createNext());
+
+    assert.equal(response.statusCode, 400, code);
+    assert.deepEqual(response.body, { error: 'Validation failed', details: [detail] });
+  }
+});
+
+test('errorHandler maps a rejected audio MIME type to 400 validation', () => {
+  const response = createResponse();
+  errorHandler(
+    new AudioUploadError('audio must be an MP3 or WebM file'),
+    {},
+    response,
+    createNext()
+  );
+
+  assert.equal(response.statusCode, 400);
+  assert.deepEqual(response.body, {
+    error: 'Validation failed',
+    details: ['audio must be an MP3 or WebM file'],
+  });
+});
 
 test('errorHandler maps malformed JSON to a safe 400', () => {
   const error = Object.assign(new SyntaxError('Unexpected token in JSON'), {

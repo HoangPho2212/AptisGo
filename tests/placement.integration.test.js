@@ -61,6 +61,11 @@ test(
       targetCefr: 'B2',
       skillModules: ['core', 'reading'],
       durationMinutes: 25,
+      // Node runs integration files concurrently and other files create
+      // published diagnostics. Pin this paper far ahead so the newest-first
+      // route always selects the document under test.
+      createdAt: new Date('2999-01-01T00:00:00.000Z'),
+      updatedAt: new Date('2999-01-01T00:00:00.000Z'),
       questions: makeQuestions(50),
     });
 
