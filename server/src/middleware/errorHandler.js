@@ -63,6 +63,32 @@ function errorHandler(error, request, response, next) {
 
   const normalized = error instanceof Error ? error : new Error(String(error));
 
+  if (normalized.name === 'MulterError') {
+    if (normalized.code === 'LIMIT_FILE_SIZE') {
+      return sendError(response, 413, 'Audio file must not exceed 10MB');
+    }
+
+    if (normalized.code === 'LIMIT_FILE_COUNT') {
+      return sendError(response, 400, 'Validation failed', [
+        'audio must be uploaded one file at a time',
+      ]);
+    }
+
+    if (normalized.code === 'LIMIT_UNEXPECTED_FILE') {
+      return sendError(response, 400, 'Validation failed', [
+        `unexpected file field "${normalized.field ?? 'unknown'}"`,
+      ]);
+    }
+
+    return sendError(response, 400, 'Validation failed', [
+      normalized.message || 'audio upload failed',
+    ]);
+  }
+
+  if (normalized.name === 'AudioUploadError') {
+    return sendError(response, getStatus(normalized), 'Validation failed', [normalized.message]);
+  }
+
   if (normalized.type === 'entity.too.large') {
     return sendError(response, 413, 'Payload too large');
   }
