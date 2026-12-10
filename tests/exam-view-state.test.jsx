@@ -8,6 +8,7 @@ import {
   EXAM_WARNING_SECONDS,
   INCOMPLETE_TEST_MESSAGE,
   LISTENING_PLAY_LIMIT,
+  audioUrlFor,
   buildSubmissionPayload,
   canPlayTrack,
   countAnsweredQuestions,
@@ -35,6 +36,7 @@ import {
   withExamSubmitted,
   withExamSubmitting,
   withExamTest,
+  withAudioUrl,
   withOptionAnswer,
   withSubmissionError,
   withTextField,
@@ -49,6 +51,7 @@ import { EXAM_TEST, LISTENING_TEST } from './screen-fixtures.jsx';
 
 const NOW = new Date('2026-11-23T09:00:00.000Z');
 const ORDER_QUESTION = EXAM_TEST.questions[2];
+const AUDIO_URL = '/uploads/audio/3f0c3a2e-1b6c-4f1f-9c2a-0d5e7a8b9c10.webm';
 
 function readyState(now = NOW) {
   return withExamTest(createExamViewState(), EXAM_TEST, now);
@@ -84,6 +87,7 @@ describe('ExamViewState', () => {
       status: 'loading',
       test: null,
       answers: {},
+      audioUrls: {},
       flags: {},
       playCounts: {},
       startedAt: null,
@@ -193,6 +197,35 @@ describe('ExamViewState', () => {
     expect(viewState.answers.e5).toBe('An essay.');
   });
 
+  it('records an uploaded speaking URL without touching the answer map', () => {
+    let viewState = readyState();
+
+    expect(viewState.audioUrls).toEqual({});
+    expect(audioUrlFor(viewState, 'e6')).toBeNull();
+
+    viewState = withAudioUrl(viewState, 'e6', AUDIO_URL);
+
+    expect(viewState.audioUrls).toEqual({ e6: AUDIO_URL });
+    expect(audioUrlFor(viewState, 'e6')).toBe(AUDIO_URL);
+    expect(viewState.answers.e6).toBeUndefined();
+    expect(countAnsweredQuestions(viewState)).toBe(1);
+  });
+
+  it('ignores audio URLs that cannot belong to an answer', () => {
+    const ready = readyState();
+    const submitting = withExamSubmitting(ready);
+
+    expect(withAudioUrl(ready, 'e1', AUDIO_URL)).toBe(ready);
+    expect(withAudioUrl(ready, 'e6', 'https://example.com/evil.webm')).toBe(ready);
+    expect(withAudioUrl(ready, 'e6', '/uploads/audio/answer.webm')).toBe(ready);
+    expect(withAudioUrl(ready, 'e6', '')).toBe(ready);
+    expect(withAudioUrl(ready, '', AUDIO_URL)).toBe(ready);
+    expect(withAudioUrl(submitting, 'e6', AUDIO_URL)).toBe(submitting);
+    expect(audioUrlFor(ready, 'e1')).toBeNull();
+    expect(audioUrlFor(ready, 'ghost')).toBeNull();
+    expect(audioUrlFor(createExamViewState(), 'e6')).toBeNull();
+  });
+
   it('gives sentence order a deterministic shuffle that pins fixed sentences', () => {
     const first = initialSentenceOrder(ORDER_QUESTION);
     const second = initialSentenceOrder(ORDER_QUESTION);
@@ -256,6 +289,17 @@ describe('ExamViewState', () => {
 
     viewState = moveSentence(viewState, 'e3', 1, 'down');
     expect(countAnsweredQuestions(viewState)).toBe(5);
+  });
+
+  it('credits an uploaded recording as answered in the palette', () => {
+    let viewState = readyState();
+
+    expect(questionStatuses(viewState)[5]).toMatchObject({ questionId: 'e6', answered: false });
+
+    viewState = withAudioUrl(viewState, 'e6', AUDIO_URL);
+
+    expect(countAnsweredQuestions(viewState)).toBe(1);
+    expect(questionStatuses(viewState)[5]).toMatchObject({ questionId: 'e6', answered: true });
   });
 
   it('toggles a question flag on and off', () => {
@@ -437,6 +481,20 @@ describe('ExamViewState', () => {
     expect(withExamError(createExamViewState(), { message: 'x' }).playCounts).toEqual({});
   });
 
+  it('keeps uploaded recordings through submission transitions and clears them for a new attempt', () => {
+    const recorded = withAudioUrl(readyState(), 'e6', AUDIO_URL);
+    const submitting = withExamSubmitting(recorded);
+    const submitted = withExamSubmitted(submitting, { status: 'pending_review' }, { now: NOW });
+    const failed = withSubmissionError(submitting, { message: 'Offline' });
+    const fresh = withExamTest(createExamViewState(), EXAM_TEST, NOW);
+
+    expect(submitting.audioUrls).toEqual({ e6: AUDIO_URL });
+    expect(submitted.audioUrls).toEqual({ e6: AUDIO_URL });
+    expect(failed.audioUrls).toEqual({ e6: AUDIO_URL });
+    expect(fresh.audioUrls).toEqual({});
+    expect(withExamError(createExamViewState(), { message: 'x' }).audioUrls).toEqual({});
+  });
+
   it('builds one answer per question, sending null for anything unanswered', () => {
     expect(buildSubmissionPayload(readyState())).toEqual({
       testId: 'test-exam-1',
@@ -473,6 +531,16 @@ describe('ExamViewState', () => {
       submittedAnswer: 'Dear Sir, I would like to request leave.',
     });
     expect(payload.answers[5]).toEqual({ questionId: 'e6', submittedAnswer: null });
+  });
+
+  it('sends the uploaded URL beside the null audio answer', () => {
+    const payload = buildSubmissionPayload(withAudioUrl(readyState(), 'e6', AUDIO_URL));
+
+    expect(payload.answers[5]).toEqual({
+      questionId: 'e6',
+      submittedAnswer: null,
+      mediaUrl: AUDIO_URL,
+    });
   });
 
   it('drops out-of-range and unknown answer values from the payload', () => {
@@ -634,6 +702,50 @@ describe('ExamViewState', () => {
     expect(viewState.status).toBe('ready');
     expect(viewState.answers).toEqual({ e1: 2 });
     expect(viewState.flags).toEqual({});
+    expect(viewState.audioUrls).toEqual({});
+  });
+
+  it('restores uploaded recordings for audio questions and drops anything else', () => {
+    const saved = {
+      version: 1,
+      testId: EXAM_TEST.id,
+      startedAt: '2026-11-23T08:50:00.000Z',
+      expiresAt: '2026-11-23T09:50:00.000Z',
+      answers: { e1: 1 },
+      audioUrls: {
+        e6: AUDIO_URL,
+        e1: AUDIO_URL,
+        'ghost-question': AUDIO_URL,
+        e5: 'javascript:alert(1)',
+      },
+      submittedAt: null,
+      autoSubmitted: false,
+      result: null,
+    };
+
+    const viewState = hydrateExamViewState(saved, EXAM_TEST, NOW);
+
+    expect(viewState.audioUrls).toEqual({ e6: AUDIO_URL });
+    expect(audioUrlFor(viewState, 'e6')).toBe(AUDIO_URL);
+    expect(countAnsweredQuestions(viewState)).toBe(2);
+  });
+
+  it('hydrates a record written before audio URLs existed', () => {
+    const saved = {
+      version: 1,
+      testId: EXAM_TEST.id,
+      startedAt: '2026-11-23T08:50:00.000Z',
+      expiresAt: '2026-11-23T09:50:00.000Z',
+      answers: { e1: 2 },
+      submittedAt: null,
+      autoSubmitted: false,
+      result: null,
+    };
+
+    const viewState = hydrateExamViewState(saved, EXAM_TEST, NOW);
+
+    expect(viewState.status).toBe('ready');
+    expect(viewState.audioUrls).toEqual({});
   });
 
   it('restores play counts for listening tracks and drops anything else', () => {
@@ -739,6 +851,15 @@ describe('Exam progress storage', () => {
     saveExamProgress(toggleQuestionFlag(answeredState(), 'e3'), NOW);
 
     expect(readExamProgress(EXAM_TEST.id).flags).toEqual({ e3: true });
+  });
+
+  it('persists uploaded speaking URLs with the attempt', () => {
+    saveExamProgress(withAudioUrl(answeredState(), 'e6', AUDIO_URL), NOW);
+
+    const saved = readExamProgress(EXAM_TEST.id);
+
+    expect(saved.audioUrls).toEqual({ e6: AUDIO_URL });
+    expect(saved.updatedAt).toBe('2026-11-23T09:00:00.000Z');
   });
 
   it('accepts a stored record that predates flags', () => {

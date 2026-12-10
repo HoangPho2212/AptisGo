@@ -23,6 +23,21 @@ export const EXAM_STATUS = Object.freeze({
   ERROR: 'error',
 });
 
+/**
+ * Only URLs minted by #0031 belong in an answer. The check also makes a
+ * hand-edited `sessionStorage` record harmless.
+ */
+export const UPLOADED_AUDIO_URL_PATTERN =
+  /^\/uploads\/audio\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(mp3|webm)$/i;
+
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isUploadedAudioUrl(value) {
+  return typeof value === 'string' && UPLOADED_AUDIO_URL_PATTERN.test(value);
+}
+
 const QUESTION_TYPES = Object.freeze([
   'mcq_single',
   'dropdown_match',
@@ -39,6 +54,7 @@ const QUESTION_TYPES = Object.freeze([
  * @property {'loading'|'ready'|'submitting'|'submitted'|'error'} status
  * @property {object|null} test
  * @property {Record<string, unknown>} answers
+ * @property {Record<string, string>} audioUrls
  * @property {Record<string, true>} flags
  * @property {Record<string, number>} playCounts
  * @property {string|null} startedAt
@@ -133,6 +149,7 @@ export function createExamViewState() {
     status: EXAM_STATUS.LOADING,
     test: null,
     answers: {},
+    audioUrls: {},
     flags: {},
     playCounts: {},
     startedAt: null,
@@ -157,6 +174,7 @@ export function withExamTest(viewState, test, now = new Date()) {
       status: EXAM_STATUS.ERROR,
       test: null,
       answers: {},
+      audioUrls: {},
       flags: {},
       playCounts: {},
       startedAt: null,
@@ -176,6 +194,7 @@ export function withExamTest(viewState, test, now = new Date()) {
     status: EXAM_STATUS.READY,
     test,
     answers: {},
+    audioUrls: {},
     flags: {},
     playCounts: {},
     startedAt,
@@ -198,6 +217,7 @@ export function withExamError(viewState, error = {}) {
     status: EXAM_STATUS.ERROR,
     test: null,
     answers: {},
+    audioUrls: {},
     flags: {},
     playCounts: {},
     startedAt: null,
@@ -493,9 +513,79 @@ export function withEssayText(viewState, questionId, value) {
 
 /**
  * @param {ExamViewState} viewState
+ * @param {unknown} questionId
+ * @returns {object|null}
+ */
+function questionFor(viewState, questionId) {
+  if (typeof questionId !== 'string' || questionId.length === 0) {
+    return null;
+  }
+
+  return (viewState.test?.questions ?? []).find((question) => question.id === questionId) ?? null;
+}
+
+/**
+ * Store the URL minted by `POST /api/submissions/upload-audio`. The answer map
+ * stays untouched: the server requires `submittedAnswer: null` for audio.
+ *
+ * @param {ExamViewState} viewState
+ * @param {string} questionId
+ * @param {string} mediaUrl
+ * @returns {ExamViewState}
+ */
+export function withAudioUrl(viewState, questionId, mediaUrl) {
+  const question = questionFor(viewState, questionId);
+
+  if (
+    viewState.status !== EXAM_STATUS.READY ||
+    !question ||
+    question.questionType !== 'audio_record' ||
+    !isUploadedAudioUrl(mediaUrl)
+  ) {
+    return viewState;
+  }
+
+  return {
+    ...viewState,
+    audioUrls: { ...(viewState.audioUrls ?? {}), [questionId]: mediaUrl },
+  };
+}
+
+/**
+ * @param {ExamViewState} viewState
+ * @param {string} questionId
+ * @returns {string|null}
+ */
+export function audioUrlFor(viewState, questionId) {
+  const question = questionFor(viewState, questionId);
+
+  if (!question || question.questionType !== 'audio_record') {
+    return null;
+  }
+
+  const stored = viewState.audioUrls?.[questionId];
+
+  return isUploadedAudioUrl(stored) ? stored : null;
+}
+
+/**
+ * @param {ExamViewState} viewState
+ * @param {object} question
+ * @returns {boolean}
+ */
+function isQuestionAnswered(viewState, question) {
+  return (
+    answerFor(question, viewState.answers[question.id]) !== null ||
+    audioUrlFor(viewState, question.id) !== null
+  );
+}
+
+/**
  * @param {object} question
  * @param {Array<string>} order
- * @returns {ExamViewState}
+ * @param {number} index
+ * @param {'up'|'down'} direction
+ * @returns {number}
  */
 function sentenceMoveTarget(question, order, index, direction) {
   if (direction !== 'up' && direction !== 'down') {
@@ -567,8 +657,8 @@ export function countWords(text) {
  * @returns {number}
  */
 export function countAnsweredQuestions(viewState) {
-  return (viewState.test?.questions ?? []).filter(
-    (question) => answerFor(question, viewState.answers[question.id]) !== null
+  return (viewState.test?.questions ?? []).filter((question) =>
+    isQuestionAnswered(viewState, question)
   ).length;
 }
 
@@ -650,7 +740,7 @@ export function questionStatuses(viewState) {
     number: index + 1,
     skill: question.skill,
     part: question.part,
-    answered: answerFor(question, viewState.answers[question.id]) !== null,
+    answered: isQuestionAnswered(viewState, question),
     flagged: isQuestionFlagged(viewState, question.id),
   }));
 }
@@ -762,10 +852,19 @@ export function buildSubmissionPayload(viewState) {
 
   return {
     testId: String(viewState.test.id),
-    answers: (viewState.test.questions ?? []).map((question) => ({
-      questionId: String(question.id),
-      submittedAnswer: answerFor(question, viewState.answers[question.id]),
-    })),
+    answers: (viewState.test.questions ?? []).map((question) => {
+      const entry = {
+        questionId: String(question.id),
+        submittedAnswer: answerFor(question, viewState.answers[question.id]),
+      };
+      const mediaUrl = audioUrlFor(viewState, question.id);
+
+      if (mediaUrl !== null) {
+        entry.mediaUrl = mediaUrl;
+      }
+
+      return entry;
+    }),
   };
 }
 
@@ -969,6 +1068,36 @@ function sanitizePlayCounts(test, raw) {
 }
 
 /**
+ * Only audio questions in the loaded test may keep a URL, and only a URL that
+ * the upload endpoint could have minted. A hand-edited stored record cannot
+ * inject an arbitrary string into the submission payload.
+ *
+ * @param {object} test
+ * @param {unknown} raw
+ * @returns {Record<string, string>}
+ */
+function sanitizeAudioUrls(test, raw) {
+  if (!isPlainObject(raw)) {
+    return {};
+  }
+
+  const audioQuestionIds = new Set(
+    (test.questions ?? [])
+      .filter((question) => question.questionType === 'audio_record')
+      .map((question) => String(question.id))
+  );
+  const urls = {};
+
+  for (const [questionId, value] of Object.entries(raw)) {
+    if (audioQuestionIds.has(questionId) && isUploadedAudioUrl(value)) {
+      urls[questionId] = value;
+    }
+  }
+
+  return urls;
+}
+
+/**
  * @param {unknown} saved
  * @param {object} test
  * @param {Date} [now]
@@ -987,6 +1116,7 @@ export function hydrateExamViewState(saved, test, now = new Date()) {
   }
 
   const answers = sanitizeAnswers(test, saved.answers);
+  const audioUrls = sanitizeAudioUrls(test, saved.audioUrls);
   const flags = sanitizeFlags(test, saved.flags);
   const playCounts = sanitizePlayCounts(test, saved.playCounts);
   const startedAt = isIsoString(saved.startedAt) ? saved.startedAt : fresh.startedAt;
@@ -999,6 +1129,7 @@ export function hydrateExamViewState(saved, test, now = new Date()) {
       ...fresh,
       status: EXAM_STATUS.SUBMITTED,
       answers,
+      audioUrls,
       flags,
       playCounts,
       startedAt,
@@ -1012,6 +1143,7 @@ export function hydrateExamViewState(saved, test, now = new Date()) {
   return {
     ...fresh,
     answers,
+    audioUrls,
     flags,
     playCounts,
     startedAt,

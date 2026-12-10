@@ -17,6 +17,7 @@ import {
 import {
   EXAM_STATUS,
   EXAM_TICK_MS,
+  audioUrlFor,
   buildSubmissionPayload,
   countAnsweredQuestions,
   countFlaggedQuestions,
@@ -31,6 +32,7 @@ import {
   recordTrackPlay,
   remainingSeconds,
   toggleQuestionFlag,
+  withAudioUrl,
   withDropdownAnswer,
   withEssayText,
   withExamError,
@@ -251,9 +253,33 @@ export default function MockExamPage() {
   const [now, setNow] = useState(() => new Date());
   const [activeQuestionId, setActiveQuestionId] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [audioBusyIds, setAudioBusyIds] = useState(() => new Set());
   const inFlight = useRef(false);
   const autoSubmitFired = useRef(false);
   const skipNextSave = useRef(false);
+  const audioBusyRef = useRef(false);
+
+  const handleAudioBusyChange = useCallback((questionId, busy) => {
+    setAudioBusyIds((current) => {
+      if (current.has(questionId) === busy) {
+        return current;
+      }
+
+      const next = new Set(current);
+
+      if (busy) {
+        next.add(questionId);
+      } else {
+        next.delete(questionId);
+      }
+
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    audioBusyRef.current = audioBusyIds.size > 0;
+  }, [audioBusyIds]);
 
   useEffect(() => {
     if (!user) {
@@ -358,6 +384,10 @@ export default function MockExamPage() {
         return;
       }
 
+      if (!autoSubmitted && audioBusyRef.current) {
+        return;
+      }
+
       const payload = buildSubmissionPayload(viewState);
 
       if (!payload) {
@@ -408,6 +438,7 @@ export default function MockExamPage() {
   const answered = countAnsweredQuestions(viewState);
   const flagged = countFlaggedQuestions(viewState);
   const isReady = viewState.status === EXAM_STATUS.READY;
+  const audioBusy = audioBusyIds.size > 0;
   const saveLabel =
     saveSnapshot.status === 'pending'
       ? 'Saving…'
@@ -418,6 +449,7 @@ export default function MockExamPage() {
   function handleRetry() {
     setConfirmOpen(false);
     setRecovered(null);
+    setAudioBusyIds(new Set());
     setViewState(createExamViewState());
     setReloadKey((count) => count + 1);
   }
@@ -429,6 +461,7 @@ export default function MockExamPage() {
     setConfirmOpen(false);
     setRecovered(null);
     setActiveQuestionId(null);
+    setAudioBusyIds(new Set());
     setNow(new Date());
     setViewState(withExamTest(createExamViewState(), test));
   }
@@ -547,6 +580,7 @@ export default function MockExamPage() {
                       index={index}
                       anchorId={`exam-question-${question.id}`}
                       answer={viewState.answers[question.id]}
+                      mediaUrl={audioUrlFor(viewState, question.id)}
                       flagged={isQuestionFlagged(viewState, question.id)}
                       playsUsed={playsUsedFor(viewState, question.id)}
                       disabled={!isReady}
@@ -556,6 +590,10 @@ export default function MockExamPage() {
                       onPlayStarted={() =>
                         setViewState((current) => recordTrackPlay(current, question.id))
                       }
+                      onAudioUploaded={(url) =>
+                        setViewState((current) => withAudioUrl(current, question.id, url))
+                      }
+                      onAudioBusyChange={(busy) => handleAudioBusyChange(question.id, busy)}
                       onOption={(optionIndex) =>
                         setViewState((current) =>
                           withOptionAnswer(current, question.id, optionIndex)
@@ -608,13 +646,19 @@ export default function MockExamPage() {
                   <button
                     type="button"
                     onClick={() => setConfirmOpen(true)}
-                    disabled={!isReady || totalQuestions === 0}
+                    disabled={!isReady || totalQuestions === 0 || audioBusy}
                     className={`mt-4 ${PRIMARY_BUTTON}`}
                   >
                     {viewState.status === EXAM_STATUS.SUBMITTING
                       ? 'Submitting…'
                       : 'Review and submit'}
                   </button>
+
+                  {audioBusy ? (
+                    <p className="mt-3 text-xs font-medium text-amber-200">
+                      Finish or stop your recording before submitting.
+                    </p>
+                  ) : null}
 
                   <p role="status" className="mt-3 text-xs text-slate-500">
                     {saveLabel}

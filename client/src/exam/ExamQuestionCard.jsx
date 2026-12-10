@@ -1,5 +1,6 @@
 import { countWords, sentenceOrderFor } from './examViewState.js';
 import ListeningAudioPlayer from './ListeningAudioPlayer.jsx';
+import SpeakingRecorder from './SpeakingRecorder.jsx';
 
 const DROPDOWN_TYPES = Object.freeze(['dropdown_match', 'dropdown_cloze']);
 
@@ -218,15 +219,6 @@ function EssayText({ question, answer, promptId, disabled, onEssayChange }) {
   );
 }
 
-function AudioNotice() {
-  return (
-    <p className="mt-4 rounded-xl border border-amber-400/25 bg-amber-400/10 p-3 text-sm leading-6 text-amber-100">
-      Recording arrives with FR05 (audio submission). This task is stored as unanswered so a
-      lecturer reviews it.
-    </p>
-  );
-}
-
 export default function ExamQuestionCard({
   question,
   index,
@@ -234,6 +226,7 @@ export default function ExamQuestionCard({
   anchorId,
   flagged = false,
   playsUsed = 0,
+  mediaUrl = null,
   disabled = false,
   onOption,
   onDropdown,
@@ -242,6 +235,8 @@ export default function ExamQuestionCard({
   onEssayChange,
   onToggleFlag,
   onPlayStarted,
+  onAudioUploaded,
+  onAudioBusyChange,
 }) {
   if (!question) {
     return null;
@@ -336,7 +331,15 @@ export default function ExamQuestionCard({
         />
       ) : null}
 
-      {question.questionType === 'audio_record' ? <AudioNotice /> : null}
+      {question.questionType === 'audio_record' ? (
+        <SpeakingRecorder
+          question={question}
+          mediaUrl={mediaUrl}
+          disabled={disabled}
+          onUploaded={onAudioUploaded}
+          onBusyChange={onAudioBusyChange}
+        />
+      ) : null}
     </section>
   );
 }
