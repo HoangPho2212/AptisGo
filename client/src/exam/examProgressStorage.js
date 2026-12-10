@@ -11,6 +11,7 @@ export const EXAM_SAVABLE_STATUSES = Object.freeze(['ready', 'submitting', 'subm
  * @property {string} startedAt
  * @property {string} expiresAt
  * @property {Record<string, unknown>} answers
+ * @property {Record<string, string>} [audioUrls]
  * @property {Record<string, true>} [flags]
  * @property {Record<string, number>} [playCounts]
  * @property {string|null} submittedAt
@@ -44,6 +45,10 @@ function isValidProgress(value) {
     value.answers !== null &&
     typeof value.answers === 'object' &&
     !Array.isArray(value.answers) &&
+    (value.audioUrls === undefined ||
+      (value.audioUrls !== null &&
+        typeof value.audioUrls === 'object' &&
+        !Array.isArray(value.audioUrls))) &&
     (value.flags === undefined ||
       (value.flags !== null && typeof value.flags === 'object' && !Array.isArray(value.flags))) &&
     (value.playCounts === undefined ||
@@ -79,6 +84,7 @@ export function saveExamProgress(viewState, now = new Date()) {
     startedAt: viewState.startedAt,
     expiresAt: viewState.expiresAt,
     answers: viewState.answers,
+    audioUrls: viewState.audioUrls ?? {},
     flags: viewState.flags ?? {},
     playCounts: viewState.playCounts ?? {},
     submittedAt: viewState.submittedAt,

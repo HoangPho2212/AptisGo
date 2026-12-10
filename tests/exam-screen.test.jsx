@@ -100,7 +100,8 @@ describe('Timed mock exam screen', () => {
     expect(screen.getByText('The manager opened the meeting.')).toBeInTheDocument();
     expect(screen.getByLabelText('Full name')).toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: /write a short email/i })).toBeInTheDocument();
-    expect(screen.getByText(/recording arrives with fr05/i)).toBeInTheDocument();
+    expect(screen.getByText(/cannot record audio/i)).toBeInTheDocument();
+    expect(screen.queryByText(/recording arrives with fr05/i)).not.toBeInTheDocument();
 
     expect(getAuthorizationHeader(getApiRequests()[0])).toBe('Bearer signed.jwt.token');
   });
