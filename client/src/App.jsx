@@ -6,6 +6,7 @@ import { useAuth } from './auth/useAuth.js';
 import DashboardPage from './dashboard/DashboardPage.jsx';
 import MockExamPage from './exam/MockExamPage.jsx';
 import GoalsPage from './goals/GoalsPage.jsx';
+import LecturerReviewPage from './lecturer/LecturerReviewPage.jsx';
 import AccessDeniedPage from './pages/AccessDeniedPage.jsx';
 import LoginPage from './pages/LoginPage.jsx';
 import RegisterPage from './pages/RegisterPage.jsx';
@@ -74,7 +75,7 @@ export default function App() {
             path="/lecturer"
             element={
               <ProtectedRoute allowedRoles={['lecturer']}>
-                <WorkspacePage />
+                <LecturerReviewPage />
               </ProtectedRoute>
             }
           />

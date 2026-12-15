@@ -14,6 +14,17 @@ export const STUDENT_SESSION = {
   },
 };
 
+export const LECTURER_SESSION = {
+  token: 'signed.jwt.token',
+  tokenType: 'Bearer',
+  user: {
+    id: 'lecturer-1',
+    name: 'Dr. Hana Saleh',
+    email: 'lecturer@aptisgo.demo',
+    role: 'lecturer',
+  },
+};
+
 export const PLACEMENT_TEST = {
   id: 'test-placement-1',
   title: 'Placement Diagnostic (demo)',

@@ -78,7 +78,9 @@ describe('ProtectedRoute', () => {
     saveSession(sessionFor('lecturer'));
     renderAt('/lecturer');
 
-    expect(await screen.findByRole('heading', { name: /lecturer workspace/i })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /lecturer review workspace/i })
+    ).toBeInTheDocument();
   });
 
   it('allows an administrator into the admin workspace', async () => {
