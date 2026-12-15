@@ -6,6 +6,7 @@ import { useAuth } from './auth/useAuth.js';
 import DashboardPage from './dashboard/DashboardPage.jsx';
 import MockExamPage from './exam/MockExamPage.jsx';
 import GoalsPage from './goals/GoalsPage.jsx';
+import HistoryPage from './history/HistoryPage.jsx';
 import LecturerReviewPage from './lecturer/LecturerReviewPage.jsx';
 import AccessDeniedPage from './pages/AccessDeniedPage.jsx';
 import LoginPage from './pages/LoginPage.jsx';
@@ -60,6 +61,14 @@ export default function App() {
             element={
               <ProtectedRoute allowedRoles={['student']}>
                 <DashboardPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/history"
+            element={
+              <ProtectedRoute allowedRoles={['student']}>
+                <HistoryPage />
               </ProtectedRoute>
             }
           />

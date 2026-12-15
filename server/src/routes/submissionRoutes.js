@@ -3,6 +3,7 @@ const router = require('express').Router();
 const { audioUploadSingle } = require('../config/audioUpload');
 const {
   createSubmission,
+  getStudentHistory,
   gradeSubmission,
   listPendingSubmissions,
   uploadAudio,
@@ -17,6 +18,7 @@ router.post(
   audioUploadSingle,
   uploadAudio
 );
+router.get('/student/history', verifyToken, authorizeRoles('student'), getStudentHistory);
 router.get(
   '/lecturer/pending',
   verifyToken,

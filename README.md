@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 4 - AG-407 lecturer review workspace complete.**
+> **Status: Sprint 4 - AG-408 student results and skill history complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -85,7 +85,11 @@ seed:demo` now builds a reproducible demo database from source: three role
 > `manualScore` and `totalScore`, completes the submission, and updates the CEFR
 > baseline for a fully assessed diagnostic. The `/lecturer` workspace now renders
 > the pending queue, essay/short-field/audio readers, client-validated rubric
-> inputs, and publish confirmation against those endpoints.
+> inputs, and publish confirmation against those endpoints. The new
+> `GET /api/submissions/student/history` endpoint returns the signed-in student's
+> attempts newest first with per-skill scores, prompt context, and lecturer
+> feedback, and `/history` renders skill trends (latest/best/0-50 charts), attempt
+> score cards, and published qualitative feedback.
 
 ---
 
@@ -101,10 +105,12 @@ seed:demo` now builds a reproducible demo database from source: three role
 - [Submission API](#submission-api)
 - [Audio upload API](#audio-upload-api)
 - [Lecturer queue and grade API](#lecturer-queue-and-grade-api)
+- [Student history API](#student-history-api)
 - [Diagnostic evaluation](#diagnostic-evaluation)
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
 - [Student screens](#student-screens)
+- [Results and skill history screen](#results-and-skill-history-screen)
 - [Lecturer review workspace](#lecturer-review-workspace)
 - [Tech stack](#tech-stack)
 - [Repository layout](#repository-layout)
@@ -249,6 +255,7 @@ returns the user to `/login`.
 | `/goals`        | `ProtectedRoute allowedRoles={['student']}`  |
 | `/dashboard`    | `ProtectedRoute allowedRoles={['student']}`  |
 | `/tests/:id`    | `ProtectedRoute allowedRoles={['student']}`  |
+| `/history`      | `ProtectedRoute allowedRoles={['student']}`  |
 | `/lecturer`     | `ProtectedRoute allowedRoles={['lecturer']}` |
 | `/admin`        | `ProtectedRoute allowedRoles={['admin']}`    |
 | `/unauthorized` | Explains a role mismatch without logging out |
@@ -735,6 +742,66 @@ persisted `currentLevel`, and `User.currentLevel` is updated via
 graded but keeps its existing provisional baseline (`cefr: null`,
 `currentLevel: null`).
 
+## Student history API
+
+| Method | Path                               | Access      | Success                                                         |
+| ------ | ---------------------------------- | ----------- | --------------------------------------------------------------- |
+| `GET`  | `/api/submissions/student/history` | Student JWT | `200 { "submissions": [...], "count": N, "currentLevel": ... }` |
+
+The history read is student-only (`verifyToken` + `authorizeRoles('student')`).
+Missing/invalid tokens return `401 Authentication required`; lecturer/admin
+tokens return `403 { "error": "Forbidden" }`. Ownership is taken exclusively
+from the verified token (`request.user.id`); query parameters cannot select
+another student. Attempts are sorted newest first (`{ createdAt: -1, _id: -1 }`),
+matching the `{ student: 1, createdAt: -1 }` index. An empty history is always
+`200 { "submissions": [], "count": 0, "currentLevel": ... }`.
+
+`currentLevel` is read from the authenticated `User` document (`UNTESTED` for a
+new account, `null` only if the user record is missing). Each attempt is
+allowlisted:
+
+```json
+{
+  "submissions": [
+    {
+      "id": "6b20e840c8c53422876d0395",
+      "status": "completed",
+      "test": { "id": "6b18c0034ec3d013d176d5dc", "title": "Mock Exam B2 (demo)", "type": "mock" },
+      "autoScore": 88,
+      "manualScore": 82,
+      "totalScore": 120,
+      "skillScores": { "core": 50, "reading": 13, "listening": 25, "writing": 38, "speaking": 44 },
+      "questionCount": 8,
+      "answeredCount": 8,
+      "details": [
+        {
+          "questionId": "6b18c0034ec3d013d176d5e3",
+          "skill": "writing",
+          "part": 4,
+          "questionType": "essay_text",
+          "prompt": "Write an email to a language school asking about evening classes.",
+          "wordCount": 12,
+          "lecturerScore": 38,
+          "lecturerFeedback": "Clear structure; add a closing line."
+        }
+      ],
+      "createdAt": "2026-12-15T09:00:00.000Z",
+      "updatedAt": "2026-12-15T09:30:00.000Z"
+    }
+  ],
+  "count": 1,
+  "currentLevel": "B2"
+}
+```
+
+The test is populated with `title type questions._id questions.prompt` so each
+detail carries its prompt context. History details include only the allowlisted
+feedback fields (`questionId`, `skill`, `part`, `questionType`, `prompt`,
+`wordCount`, `lecturerScore`, `lecturerFeedback`); `submittedAnswer`,
+`mediaUrl`, `isCorrect`, `correctAnswer`, and `__v` are never serialized. The
+endpoint performs two reads (populated submissions plus the user level) and
+never writes.
+
 ## Diagnostic evaluation
 
 `server/src/services/diagnosticEvaluationService.js` maps validated raw scores
@@ -964,12 +1031,14 @@ is the end of a UTC day.
 | `/placement` | `ProtectedRoute` (student only) | Diagnostic runner backed by `GET /api/tests/placement`                      |
 | `/goals`     | `ProtectedRoute` (student only) | B1/B2 target, deadline picker, and roadmap generation                       |
 | `/dashboard` | `ProtectedRoute` (student only) | Today's checklist and progress bars                                         |
+| `/history`   | `ProtectedRoute` (student only) | Results, skill trends, attempt cards, and lecturer feedback                 |
 | `/tests/:id` | `ProtectedRoute` (student only) | Timed mock exam with palette, two-play audio, speaking capture, auto-submit |
 
-All four screens use the shared `StudentShell` header, and the student workspace
-links to the first three as Step 1, Step 2, and Step 3. `/tests/:id` still opens
-from a direct URL: `GET /api/tests` can list papers, but no picker screen
-consumes it yet.
+Student screens use the shared `StudentShell` header, whose navigation includes
+Workspace, Dashboard, Diagnostic, Goal, and History. The student workspace links
+to the first three as Step 1, Step 2, and Step 3. `/tests/:id` still opens from a
+direct URL: `GET /api/tests` can list papers, but no picker screen consumes it
+yet.
 
 `/placement` renders one question at a time for `mcq_single`, `dropdown_match`,
 and `dropdown_cloze` items, keeps answers in an explicit `PlacementViewState`,
@@ -1092,6 +1161,44 @@ Automatic submission at zero bypasses the dialog so a timed attempt is never
 left ungraded. Every submit also flushes the buffer first, so the stored draft
 matches the request body.
 
+## Results and skill history screen
+
+`/history` is student-only and loads `GET /api/submissions/student/history` into
+an explicit `HistoryViewState` (`status`: `loading | ready | empty | error`,
+`submissions`, `currentLevel`, `error`, `lastUpdatedAt`). Loading shows
+`Loading your results…`; errors show an `AuthAlert` with `Try again`; a
+malformed payload shows `The submission history response was incomplete.`; an
+empty history shows `No submissions yet.` with links to `/placement` and
+`/student`. The header shows `Current CEFR baseline: <level>` or
+`Current CEFR baseline: Not evaluated yet` and a `Refresh` control.
+
+Skilled history is derived client-side by `buildSkillHistory(submissions)` from
+the five `skillScores` (`core`, `reading`, `listening`, `writing`, `speaking`):
+
+- submissions arrive newest first; each skill's `history` is chronological
+  oldest→newest and includes only finite numeric scores;
+- `latest` is the newest scored value, `best` is the maximum, and
+  `scoredAttempts` counts scored attempts;
+- `pending_review` attempts with a null Writing/Speaking score and a matching
+  detail increment `awaitingCount`, so those skills show
+  `Awaiting lecturer review` instead of a misleading `0`.
+
+Each skill card (`Core`, `Reading`, `Listening`, `Writing`, `Speaking`) shows
+`Latest N / 50`, `Best N / 50`, a `ProgressBar` labelled `<Skill> latest score`
+(latest × 2 on the 0-100 bar), `Score trend: 38 → 42`, and an awaiting count
+when present. Attempt history cards are newest first and show test title/type,
+UTC submitted date, `Completed` / `Pending review` status, `Auto N / 150`,
+`Manual N / 100` or `Manual awaiting review`, `Total N / 200` or
+`Total pending review`, and each skill value (`Writing 38` /
+`Writing awaiting review`). `Lecturer feedback` lists every detail with
+non-empty `lecturerFeedback` with its skill/part, `Score N / 50`, prompt, and
+quote; pending attempts say `Awaiting lecturer review.` and completed attempts
+with no comments say `No lecturer feedback for this attempt.`
+
+Audio and full submitted answers are intentionally not part of the history
+payload or screen; a future answer-review view can add them with its own
+contract.
+
 ## Lecturer review workspace
 
 `/lecturer` is guarded by `ProtectedRoute allowedRoles={['lecturer']}` and uses
@@ -1203,7 +1310,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/app/Brand.jsx            # Shared logo block
 │   ├── src/app/ProgressBar.jsx      # Accessible progress bar with aria-valuenow
 │   ├── src/app/LecturerShell.jsx    # Lecturer header, review-queue nav, sign out
-│   ├── src/app/StudentShell.jsx     # Student header, navigation, and sign out
+│   ├── src/app/StudentShell.jsx     # Student header, navigation (incl. History), sign out
 │   ├── src/dashboard/DashboardPage.jsx        # /dashboard today checklist and progress
 │   ├── src/dashboard/TaskChecklist.jsx        # Accessible checkboxes with pending lock
 │   ├── src/dashboard/api.js                   # GET /today and PATCH task wrappers
@@ -1227,6 +1334,9 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/goals/api.js             # POST /api/goals wrapper
 │   ├── src/goals/goalCadence.js     # remaining days, tasks per day, deadline rules
 │   ├── src/goals/goalViewState.js   # explicit GoalViewState and validation
+│   ├── src/history/HistoryPage.jsx  # /history results, skill trends, feedback
+│   ├── src/history/api.js           # GET /api/submissions/student/history wrapper
+│   ├── src/history/historyViewState.js # explicit HistoryViewState and skill aggregation
 │   ├── src/placement/PlacementPage.jsx          # /placement diagnostic runner and result
 │   ├── src/placement/PlacementQuestionCard.jsx  # MCQ and dropdown question inputs
 │   ├── src/placement/api.js                     # placement fetch and submission wrappers
@@ -1316,7 +1426,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0031-audio-upload-endpoint.md
 │   ├── #0032-speaking-capture-upload.md
 │   ├── #0033-lecturer-queue-and-grade-endpoints.md
-│   └── #0034-lecturer-review-workspace.md
+│   ├── #0034-lecturer-review-workspace.md
+│   └── #0035-student-results-skill-history.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1356,6 +1467,9 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── seed-demo-data.test.js       # demo data shapes, ids, CLI parsing, host guard
 │   ├── seed-demo.integration.test.js # opt-in double-run idempotency and cleanup
 │   ├── server-health.test.js        # /api/health and 404 Contract
+│   ├── student-history-controller.test.js # student filter, newest sort, allowlisted feedback
+│   ├── student-history-routes.test.js # student-only guard, 200 envelope, ownership
+│   ├── student-history.integration.test.js # opt-in isolation, order, feedback, currentLevel
 │   ├── study-plan-model.test.js     # StudyPlan schema and embedded daily tasks
 │   ├── study-plan-progress.test.js  # derived percent and point totals
 │   ├── study-plan-routes.test.js    # student-only task toggle and 400 Contracts
@@ -1398,6 +1512,8 @@ Frontend test files:
 - `tests/goal-cadence.test.jsx` — deadline parsing, remaining days, and task caps
 - `tests/goal-screen.test.jsx` — B1/B2 form, validation, request body, roadmap summary
 - `tests/goal-view-state.test.jsx` — `GoalViewState` transitions and validation
+- `tests/history-screen.test.jsx` — loading/empty/error/refresh, skill cards/trends, attempts, feedback, student guard
+- `tests/history-view-state.test.jsx` — `HistoryViewState`, payload validation, skill aggregation, feedback extraction, labels
 - `tests/lecturer-screen.test.jsx` — queue states, readers, selection, client validation, exact PATCH body, success/error/refresh
 - `tests/lecturer-view-state.test.jsx` — `LecturerViewState`, payload validation, grade validation, transitions, media URL guards
 - `tests/placement-screen.test.jsx` — runner loading, navigation, finish gate, submission, retry
@@ -1426,8 +1542,12 @@ Auth portal modules:
 
 Student screen modules:
 
-- `client/src/app/StudentShell.jsx` — student header, navigation, and sign out
+- `client/src/app/StudentShell.jsx` — student header, navigation (Workspace, Dashboard, Diagnostic, Goal, History), and sign out
 - `client/src/app/Brand.jsx` — shared logo block used by both layouts
+- `client/src/app/LecturerShell.jsx` — lecturer header, review-queue navigation, and sign out
+- `client/src/history/historyViewState.js` — pure `HistoryViewState`, payload validation, skill history, feedback helpers
+- `client/src/history/HistoryPage.jsx`, `api.js`
+- `client/src/lecturer/lecturerViewState.js`, `LecturerReviewPage.jsx`, `api.js`, `mediaUrl.js`
 - `client/src/placement/placementViewState.js` — pure `PlacementViewState` helpers
 - `client/src/placement/placementProgressStorage.js` — versioned sessionStorage mirror
 - `client/src/placement/PlacementPage.jsx`, `PlacementQuestionCard.jsx`, `api.js`
@@ -1689,6 +1809,9 @@ built with Vite for production.
 | Submission validator          | `node --test "tests/*.test.js"`                                                         | Body ids, per-type answer shapes, duplicate/unknown questions, mediaUrl exclusivity, length caps; grade body rules        |
 | Submission controller         | `node --test "tests/*.test.js"`                                                         | 400 before the DB, answer-key projection, published-only lookup, 404, persisted result, diagnostic CEFR, summary          |
 | Submission routes             | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, body `400`, unknown test `404`                                                  |
+| Student history controller    | `node --test "tests/*.test.js"`                                                         | Token-scoped filter, newest sort, prompt populate, allowlisted feedback, currentLevel, empty envelope                     |
+| Student history routes        | `node --test "tests/*.test.js"`                                                         | Bearer `401`, lecturer/admin `403`, student `200`, ignored query filters, empty envelope                                  |
+| Student history integration   | `node --test "tests/*.test.js"`                                                         | Opt-in cross-student isolation, newest-first order, graded feedback, null pending scores, currentLevel                    |
 | Grade validator               | `node --test "tests/*.test.js"`                                                         | Grades array shape, 24-hex ids, 0-50 finite scores, optional/trimmed feedback, 2,000-char cap, ignored client totals      |
 | Grading service               | `node --test "tests/*.test.js"`                                                         | Manual-detail mirror, per-skill rounded mean, manual/total scores, unknown/auto/duplicate/missing grade errors            |
 | Lecturer controller           | `node --test "tests/*.test.js"`                                                         | Queue filter/sort/populate/serializer, 404/409/race, persistence, diagnostic CEFR update and partial-skill skip           |
@@ -1715,6 +1838,8 @@ built with Vite for production.
 | Goal screen                   | `npm run test:ui`                                                                       | B1/B2 selector, deadline picker, blocked submissions, request body, roadmap summary, server details, captured answers     |
 | Dashboard ViewState           | `npm run test:ui`                                                                       | Payload validation, load/empty/error transitions, pending lock, confirmed task updates, day summary                       |
 | Dashboard screen              | `npm run test:ui`                                                                       | Today checklist, progress bars, PATCH toggle, pending lock, failed toggle, empty state, retry, completion message         |
+| History ViewState             | `npm run test:ui`                                                                       | Payload validation, loading/ready/empty/error transitions, skill aggregation/awaiting counts, feedback extraction, labels |
+| History screen                | `npm run test:ui`                                                                       | Loading/empty/error/retry/refresh, skill cards/bars/trends, attempts/scores/feedback, pending wording, student guard      |
 | Exam ViewState                | `npm run test:ui`                                                                       | Payload validation, deadline math, countdown, shuffle, flags, palette, plays, audio URLs, payload/storage                 |
 | Exam screen                   | `npm run test:ui`                                                                       | Load + countdown, palette totals, flag toggles, jump/focus, exact POST body, auto-submit once, restore                    |
 | Speaking recorder screen      | `npm run test:ui`                                                                       | Prep/record timers, auto-stop, multipart upload, TC06 block, retry/re-record, permission, busy guard, restored URL        |
@@ -1786,49 +1911,50 @@ gitGraph
 
 ## Documentation
 
-| File                                                          | Contents                                            |
-| ------------------------------------------------------------- | --------------------------------------------------- |
-| `docx/01_SRS_Project_Overview.md`                             | Scope, roles, KPIs                                  |
-| `docx/02_SAD_System_Architecture.md`                          | C4 views, containers, components                    |
-| `docx/03_DDS_Database_Schema.md`                              | Mongoose schemas                                    |
-| `docx/04_ADS_API_Specification.md.md`                         | REST endpoints                                      |
-| `docx/05_CSG_Coding_Standards.md`                             | Security and coding directives                      |
-| `docx/06_BRD_MoSCoW_and_User_Stories.md.md`                   | Requirements and user stories                       |
-| `docx/07_STP_Test_Plan_and_RTM.md`                            | Test plan and traceability matrix                   |
-| `design-log/#0001-aptis-format-alignment.md`                  | Aptis format and scoring decisions                  |
-| `design-log/#0002-client-server-scaffold.md`                  | AG-101 scaffold, lint, and format decisions         |
-| `design-log/#0003-mongodb-pool-user-schema.md`                | AG-102 pool, User schema, and password decisions    |
-| `design-log/#0004-auth-controller-jwt.md`                     | AG-103 register/login and JWT decisions             |
-| `design-log/#0005-rbac-middleware.md`                         | AG-104 verifyToken and role-guard decisions         |
-| `design-log/#0006-nosql-sanitization-error-handler.md`        | AG-105 sanitization and error Contract              |
-| `design-log/#0007-authentication-portal.md`                   | AG-106 auth portal, role, email, and consent        |
-| `design-log/#0008-auth-context-axios-protected-routes.md`     | AG-107 AuthContext, Axios JWT, and route guards     |
-| `design-log/#0009-jest-postman-auth-tests.md`                 | AG-108 Jest and Postman TC01–TC03 evidence          |
-| `design-log/#0010-accept-any-valid-email.md`                  | Any-email validation with optional `@fpt.edu.vn`    |
-| `design-log/#0011-integrate-aptis-logo.md`                    | Aptis logo assets and transparent backgrounds       |
-| `design-log/#0012-test-schema-embedded-questions.md`          | AG-201 embedded Test/Question schema and NFR02      |
-| `design-log/#0013-goal-study-plan-schemas.md`                 | AG-202 Goal and StudyPlan schemas                   |
-| `design-log/#0014-placement-diagnostic-endpoint.md`           | AG-203 placement endpoint, NFR01, and NFR02         |
-| `design-log/#0015-diagnostic-cefr-evaluation.md`              | AG-204 CEFR evaluation and `currentLevel` update    |
-| `design-log/#0016-goal-roadmap-generator.md`                  | AG-205 goal upsert, remaining days, and daily tasks |
-| `design-log/#0017-study-plan-task-completion.md`              | AG-206 task completion and derived progress         |
-| `design-log/#0018-diagnostic-placement-and-goal-screens.md`   | AG-207 placement runner and goal setting screens    |
-| `design-log/#0019-student-dashboard-today-roadmap.md`         | AG-208 today dashboard read and checklist           |
-| `design-log/#0020-submission-schema.md`                       | AG-301 submission details, scores, and status       |
-| `design-log/#0021-test-detail-endpoint.md`                    | AG-302 single-test delivery and hidden answers      |
-| `design-log/#0022-submission-auto-marking.md`                 | AG-303 deterministic R/L/G marking and scores       |
-| `design-log/#0023-timed-mock-exam-screen.md`                  | AG-304 timed mock exam, countdown, and auto-submit  |
-| `design-log/#0024-exam-question-palette.md`                   | AG-305 palette states, flags, and question jumping  |
-| `design-log/#0025-listening-audio-player.md`                  | AG-306 two-play listening player and play counts    |
-| `design-log/#0026-autosave-buffer-and-submit-confirmation.md` | AG-307 autosave buffer and submit confirmation      |
-| `design-log/#0027-submission-latency-profile.md`              | AG-308 NFR01 submission latency profile             |
-| `design-log/#0028-demo-seed-script.md`                        | AG-401 demo accounts and question-bank seed         |
-| `design-log/#0029-placement-cefr-close.md`                    | AG-402 placement marking and provisional CEFR       |
-| `design-log/#0030-test-list-endpoint.md`                      | AG-403 test list contract and placement alias       |
-| `design-log/#0031-audio-upload-endpoint.md`                   | AG-404 Multer audio upload and 10 MB cap            |
-| `design-log/#0032-speaking-capture-upload.md`                 | AG-405 MediaRecorder capture, upload, and payload   |
-| `design-log/#0033-lecturer-queue-and-grade-endpoints.md`      | AG-406 lecturer pending queue and grade endpoint    |
-| `design-log/#0034-lecturer-review-workspace.md`               | AG-407 lecturer review workspace at `/lecturer`     |
+| File                                                          | Contents                                                    |
+| ------------------------------------------------------------- | ----------------------------------------------------------- |
+| `docx/01_SRS_Project_Overview.md`                             | Scope, roles, KPIs                                          |
+| `docx/02_SAD_System_Architecture.md`                          | C4 views, containers, components                            |
+| `docx/03_DDS_Database_Schema.md`                              | Mongoose schemas                                            |
+| `docx/04_ADS_API_Specification.md.md`                         | REST endpoints                                              |
+| `docx/05_CSG_Coding_Standards.md`                             | Security and coding directives                              |
+| `docx/06_BRD_MoSCoW_and_User_Stories.md.md`                   | Requirements and user stories                               |
+| `docx/07_STP_Test_Plan_and_RTM.md`                            | Test plan and traceability matrix                           |
+| `design-log/#0001-aptis-format-alignment.md`                  | Aptis format and scoring decisions                          |
+| `design-log/#0002-client-server-scaffold.md`                  | AG-101 scaffold, lint, and format decisions                 |
+| `design-log/#0003-mongodb-pool-user-schema.md`                | AG-102 pool, User schema, and password decisions            |
+| `design-log/#0004-auth-controller-jwt.md`                     | AG-103 register/login and JWT decisions                     |
+| `design-log/#0005-rbac-middleware.md`                         | AG-104 verifyToken and role-guard decisions                 |
+| `design-log/#0006-nosql-sanitization-error-handler.md`        | AG-105 sanitization and error Contract                      |
+| `design-log/#0007-authentication-portal.md`                   | AG-106 auth portal, role, email, and consent                |
+| `design-log/#0008-auth-context-axios-protected-routes.md`     | AG-107 AuthContext, Axios JWT, and route guards             |
+| `design-log/#0009-jest-postman-auth-tests.md`                 | AG-108 Jest and Postman TC01–TC03 evidence                  |
+| `design-log/#0010-accept-any-valid-email.md`                  | Any-email validation with optional `@fpt.edu.vn`            |
+| `design-log/#0011-integrate-aptis-logo.md`                    | Aptis logo assets and transparent backgrounds               |
+| `design-log/#0012-test-schema-embedded-questions.md`          | AG-201 embedded Test/Question schema and NFR02              |
+| `design-log/#0013-goal-study-plan-schemas.md`                 | AG-202 Goal and StudyPlan schemas                           |
+| `design-log/#0014-placement-diagnostic-endpoint.md`           | AG-203 placement endpoint, NFR01, and NFR02                 |
+| `design-log/#0015-diagnostic-cefr-evaluation.md`              | AG-204 CEFR evaluation and `currentLevel` update            |
+| `design-log/#0016-goal-roadmap-generator.md`                  | AG-205 goal upsert, remaining days, and daily tasks         |
+| `design-log/#0017-study-plan-task-completion.md`              | AG-206 task completion and derived progress                 |
+| `design-log/#0018-diagnostic-placement-and-goal-screens.md`   | AG-207 placement runner and goal setting screens            |
+| `design-log/#0019-student-dashboard-today-roadmap.md`         | AG-208 today dashboard read and checklist                   |
+| `design-log/#0020-submission-schema.md`                       | AG-301 submission details, scores, and status               |
+| `design-log/#0021-test-detail-endpoint.md`                    | AG-302 single-test delivery and hidden answers              |
+| `design-log/#0022-submission-auto-marking.md`                 | AG-303 deterministic R/L/G marking and scores               |
+| `design-log/#0023-timed-mock-exam-screen.md`                  | AG-304 timed mock exam, countdown, and auto-submit          |
+| `design-log/#0024-exam-question-palette.md`                   | AG-305 palette states, flags, and question jumping          |
+| `design-log/#0025-listening-audio-player.md`                  | AG-306 two-play listening player and play counts            |
+| `design-log/#0026-autosave-buffer-and-submit-confirmation.md` | AG-307 autosave buffer and submit confirmation              |
+| `design-log/#0027-submission-latency-profile.md`              | AG-308 NFR01 submission latency profile                     |
+| `design-log/#0028-demo-seed-script.md`                        | AG-401 demo accounts and question-bank seed                 |
+| `design-log/#0029-placement-cefr-close.md`                    | AG-402 placement marking and provisional CEFR               |
+| `design-log/#0030-test-list-endpoint.md`                      | AG-403 test list contract and placement alias               |
+| `design-log/#0031-audio-upload-endpoint.md`                   | AG-404 Multer audio upload and 10 MB cap                    |
+| `design-log/#0032-speaking-capture-upload.md`                 | AG-405 MediaRecorder capture, upload, and payload           |
+| `design-log/#0033-lecturer-queue-and-grade-endpoints.md`      | AG-406 lecturer pending queue and grade endpoint            |
+| `design-log/#0034-lecturer-review-workspace.md`               | AG-407 lecturer review workspace at `/lecturer`             |
+| `design-log/#0035-student-results-skill-history.md`           | AG-408 student results, history API, and skill trend screen |
 
 ## Engineering rules
 
@@ -1877,6 +2003,7 @@ gitGraph
 - [x] AG-405 - Speaking capture with MediaRecorder, client checks, and upload
 - [x] AG-406 - Lecturer pending queue and grading endpoints with diagnostic CEFR
 - [x] AG-407 - Lecturer review workspace at `/lecturer` with queue and grading
+- [x] AG-408 - Student results and skill history screen with history API
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
