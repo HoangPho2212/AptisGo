@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 4 - AG-408 student results and skill history complete.**
+> **Status: Sprint 4 - AG-409 admin test authoring complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -89,7 +89,12 @@ seed:demo` now builds a reproducible demo database from source: three role
 > `GET /api/submissions/student/history` endpoint returns the signed-in student's
 > attempts newest first with per-skill scores, prompt context, and lecturer
 > feedback, and `/history` renders skill trends (latest/best/0-50 charts), attempt
-> score cards, and published qualitative feedback.
+> score cards, and published qualitative feedback. Admin-only authoring now
+> creates and edits tests with nested question arrays: `POST /api/tests`,
+> `PUT /api/tests/:id` (full replacement with optional question-id preservation),
+> and `GET /api/tests/admin/:id` (drafts and answer keys for editing) validate
+> all seven question types, apply defaults, reject missing prompts/answer keys,
+> and serialize answer keys only on the admin routes.
 
 ---
 
@@ -102,6 +107,7 @@ seed:demo` now builds a reproducible demo database from source: three role
 - [Placement API](#placement-api)
 - [Test list API](#test-list-api)
 - [Test detail API](#test-detail-api)
+- [Test authoring API](#test-authoring-api)
 - [Submission API](#submission-api)
 - [Audio upload API](#audio-upload-api)
 - [Lecturer queue and grade API](#lecturer-queue-and-grade-api)
@@ -425,6 +431,83 @@ the route never discloses that a test exists but is hidden. `isPublished`,
 The integration suite seeds one published and one unpublished test, asserts a
 single `Test.findOne` call, deep-scans the body for `correctAnswer`, and
 requires the request to finish under 500 ms (NFR01).
+
+## Test authoring API
+
+Admin-only authoring routes (`verifyToken` + `authorizeRoles('admin')`; missing
+token `401`, student/lecturer `403 { "error": "Forbidden" }`):
+
+| Method | Path                   | Success | Purpose                                             |
+| ------ | ---------------------- | ------- | --------------------------------------------------- |
+| `POST` | `/api/tests`           | `201`   | Create a test with an embedded question array       |
+| `PUT`  | `/api/tests/:id`       | `200`   | Full replacement of a test and its questions        |
+| `GET`  | `/api/tests/admin/:id` | `200`   | Admin read for editing; includes drafts and answers |
+
+`POST`/`PUT` accept the same full body:
+
+```json
+{
+  "title": "Mock Exam C1 (draft)",
+  "description": "C1 mock covering all question types.",
+  "type": "mock",
+  "targetCefr": "C1",
+  "skillModules": ["core", "reading", "listening", "writing", "speaking"],
+  "durationMinutes": 90,
+  "isPublished": false,
+  "questions": [
+    {
+      "id": "665f0c2f5a1b2c3d4e5f6072",
+      "skill": "core",
+      "part": 1,
+      "questionType": "mcq_single",
+      "prompt": "Choose the correct option.",
+      "options": ["am", "is", "are"],
+      "correctAnswer": "is"
+    }
+  ]
+}
+```
+
+Validation runs before any database write and returns
+`400 { "error": "Validation failed", "details": [...] }`:
+
+- Top level: `title` non-empty string; `description` optional string/`null`;
+  `type` in `diagnostic | mock | practice`; `targetCefr` in `B1 | B2 | C1`
+  (default `B2`); `skillModules` unique skills (default `[]`); `durationMinutes`
+  positive integer; `isPublished` boolean (default `true`); `questions` array
+  (default `[]`; published tests need at least one question).
+- Question common: `skill` in the five skills; `part` `1-4`; `questionType` in
+  the seven types; `prompt` required non-empty string (missing prompt yields
+  `questions[i].prompt is required`, the TC10 negative case);
+  `contextPassage`/`mediaUrl` optional strings or `null`; `prepTimeSeconds`
+  integer `0-120` (default `0`); `recordTimeSeconds` integer `10-120` (default
+  `45`); `minWords`/`maxWords` positive integers or `null`, with `maxWords >
+minWords` when both are set; optional unique 24-hex `id` preserved as the
+  embedded question `_id`.
+- Type rules: `mcq_single` needs at least two unique options and a
+  `correctAnswer` equal to one option; `dropdown_match`/`dropdown_cloze` need
+  non-empty sets with prompt, at least two unique options, and a correct answer
+  from those options; `sentence_order` needs at least two sentences with unique
+  positive `order`, non-empty `text`, and boolean `isFixed` (default `false`);
+  `short_fields` needs non-empty form fields with unique `fieldId`, `label`,
+  integer `minWords >= 1` (default `1`), integer `maxWords >= minWords` (default
+  `5`); manual types never store a top-level `correctAnswer`; unknown fields are
+  ignored.
+
+`PUT` replaces mutable fields (`$set`) while keeping `_id`/`createdAt` and
+refreshing `updatedAt`. Supplied question `id`s keep their embedded `_id`s so
+existing submissions/lecturer queues retain prompt joins; new questions get
+fresh ids. Omitted optional fields reset to defaults. Invalid id →
+`400 Invalid identifier`; unknown id → `404 { "error": "Test not found" }`.
+
+Success responses use the admin authoring representation, which includes
+`isPublished`, `questionCount`, generated question/set/sentence/field ids, and
+answer keys (`questions[].correctAnswer`, `dropdownSets[].correctAnswer`) and
+omits `__v`/unknown fields. `GET /api/tests/admin/:id` returns unpublished drafts
+too and opts into `+questions.correctAnswer
++questions.dropdownSets.correctAnswer`; student routes remain answer-free and
+published-only. `DELETE /api/tests/:id` and an admin test list remain on the
+FR08/ADS backlog; AG-409 covers create/edit plus the admin edit read.
 
 ## Submission API
 
@@ -1356,7 +1439,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/controllers/goalController.js  # goal upsert + roadmap generation
 │   ├── src/controllers/studyPlanController.js # task completion + progress
 │   ├── src/controllers/submissionController.js # POST /api/submissions marking + audio upload
-│   ├── src/controllers/testController.js  # test list, placement, and detail delivery
+│   ├── src/controllers/testController.js  # test list, detail, placement, admin authoring
 │   ├── src/middleware/authMiddleware.js   # verifyToken, authorizeRoles
 │   ├── src/middleware/errorHandler.js     # 404 + centralized error mapping (incl. multer)
 │   ├── src/middleware/mongoSanitize.js    # Express 5 adapter for sanitization
@@ -1370,7 +1453,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/routes/goalRoutes.js     # /api/goals router
 │   ├── src/routes/studyPlanRoutes.js # /api/study-plans router
 │   ├── src/routes/submissionRoutes.js # /api/submissions upload, create, queue, grade
-│   ├── src/routes/testRoutes.js     # /api/tests list, placement, and detail router
+│   ├── src/routes/testRoutes.js     # /api/tests read, placement, admin create/read/update
 │   ├── src/seeds/demoData.js        # demo accounts, question bank, deterministic ids
 │   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
@@ -1386,6 +1469,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/validators/objectIdValidator.js # shared 24-hex ObjectId Contract
 │   ├── src/validators/studyPlanValidator.js # task id and completion validation
 │   ├── src/validators/submissionValidator.js # submission body, answers, and grade body validation
+│   ├── src/validators/testAuthoringValidator.js # admin test/question authoring rules
 │   ├── src/validators/testListQueryValidator.js # list type filter and placement alias
 │   ├── uploads/audio/                # runtime recordings (gitignored)
 │   ├── eslint.config.js             # Node globals
@@ -1427,7 +1511,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0032-speaking-capture-upload.md
 │   ├── #0033-lecturer-queue-and-grade-endpoints.md
 │   ├── #0034-lecturer-review-workspace.md
-│   └── #0035-student-results-skill-history.md
+│   ├── #0035-student-results-skill-history.md
+│   └── #0036-admin-test-bank-authoring.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1482,6 +1567,10 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── submission-lecturer.integration.test.js # opt-in TC07 queue → TC08 grade → CEFR flow
 │   ├── support/
 │   │   └── latencyStats.js           # shared percentile helper for the profile
+│   ├── test-authoring-controller.test.js # create/update/read, id preservation, admin serializer
+│   ├── test-authoring-routes.test.js # admin-only guards, 400/404/201/200, TC10
+│   ├── test-authoring-validator.test.js # test/question authoring rules for all seven types
+│   ├── test-authoring.integration.test.js # opt-in create/read/update round-trip and answer hiding
 │   ├── test-list-controller.test.js # list query, projection, summary, empty result
 │   ├── test-list-routes.test.js     # student-only guard, type 400, envelope, precedence
 │   ├── test-list-validator.test.js  # canonical types, placement alias, query shapes
@@ -1792,6 +1881,10 @@ built with Vite for production.
 | Test list validator           | `node --test "tests/*.test.js"`                                                         | Optional type, canonical values, placement alias, unknown/empty/repeated rejection                                        |
 | Test list controller          | `node --test "tests/*.test.js"`                                                         | 400 before DB, published filter, alias mapping, projection, sort, summary, empty list                                     |
 | Test list routes              | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, type `400`, envelope, `/placement` + `/:id` precedence                          |
+| Test authoring validator      | `node --test "tests/*.test.js"`                                                         | Test/question defaults, TC10 prompt, all seven types, ids, options/answers, bounds, unknown-field allowlist               |
+| Test authoring controller     | `node --test "tests/*.test.js"`                                                         | Create/update/read ordering, allowlist payload, question-id preservation, 404, admin serializer answers                   |
+| Test authoring routes         | `node --test "tests/*.test.js"`                                                         | Admin-only guards on POST/PUT/admin GET, TC10 400, invalid id 400, 404, 201/200 responses                                 |
+| Test authoring integration    | `node --test "tests/*.test.js"`                                                         | Opt-in create draft → admin read → publish/update preserving ids → student answer-free detail → cleanup                   |
 | Diagnostic evaluation         | `node --test "tests/*.test.js"`                                                         | 0-50 validation, A1-C1 boundaries, Core modifier, lowest-skill resolution, partial placement mode                         |
 | Goal validator                | `node --test "tests/*.test.js"`                                                         | Deadline presence, certificate enum, cadence bounds, defaults                                                             |
 | Roadmap generator             | `node --test "tests/*.test.js"`                                                         | Date-only parsing, past/too-far rejection, remaining days, task rotation, caps                                            |
@@ -1955,6 +2048,7 @@ gitGraph
 | `design-log/#0033-lecturer-queue-and-grade-endpoints.md`      | AG-406 lecturer pending queue and grade endpoint            |
 | `design-log/#0034-lecturer-review-workspace.md`               | AG-407 lecturer review workspace at `/lecturer`             |
 | `design-log/#0035-student-results-skill-history.md`           | AG-408 student results, history API, and skill trend screen |
+| `design-log/#0036-admin-test-bank-authoring.md`               | AG-409 admin test create/edit and admin authoring read      |
 
 ## Engineering rules
 
@@ -2004,6 +2098,7 @@ gitGraph
 - [x] AG-406 - Lecturer pending queue and grading endpoints with diagnostic CEFR
 - [x] AG-407 - Lecturer review workspace at `/lecturer` with queue and grading
 - [x] AG-408 - Student results and skill history screen with history API
+- [x] AG-409 - Admin test bank create/edit endpoints with authoring validation
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
