@@ -14,8 +14,8 @@ const WORKSPACES = {
   lecturer: {
     eyebrow: 'Lecturer workspace',
     title: 'Lecturer workspace',
-    subtitle: 'Your review queue, rubric grading, and cohort insights will live here.',
-    next: 'The writing and speaking review queue will be added in a later screen.',
+    subtitle: 'Your review queue, rubric grading, and cohort insights live here.',
+    next: 'Open the review queue to grade pending Writing and Speaking submissions.',
   },
   admin: {
     eyebrow: 'Administrator workspace',
