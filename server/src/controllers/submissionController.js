@@ -3,18 +3,30 @@ const Test = require('../models/Test');
 const { PUBLIC_AUDIO_PATH } = require('../config/audioUpload');
 const {
   PLACEMENT_AUTO_SKILLS,
+  evaluateDiagnosticForUser,
   evaluatePlacementForUser,
 } = require('../services/diagnosticEvaluationService');
 const {
   validateAnswersForTest,
+  validateGradeBody,
   validateSubmissionBody,
 } = require('../validators/submissionValidator');
 const { markSubmission } = require('../services/autoMarkingService');
+const { applyGrades } = require('../services/gradingService');
+const { isObjectId } = require('../validators/objectIdValidator');
 
 const TEST_NOT_FOUND = 'Test not found';
+const SUBMISSION_NOT_FOUND = 'Submission not found';
+const SUBMISSION_NOT_PENDING = 'Submission is not pending review';
+const INVALID_IDENTIFIER = 'Invalid identifier';
 const VALIDATION_FAILED = 'Validation failed';
 const AUDIO_FILE_REQUIRED = 'audio file is required';
 const ANSWER_KEY_PROJECTION = '+questions.correctAnswer +questions.dropdownSets.correctAnswer';
+const PENDING_STATUS = 'pending_review';
+const PENDING_QUEUE_SORT = Object.freeze({ createdAt: 1, _id: 1 });
+const LECTURER_STUDENT_POPULATE = 'name email';
+const LECTURER_TEST_POPULATE = 'title type questions._id questions.prompt';
+const CEFR_SKILLS = Object.freeze(['reading', 'listening', 'writing', 'speaking']);
 
 /**
  * @param {object} detail
@@ -70,6 +82,93 @@ function serializeSubmission(submission, test, placement = null) {
     questionCount: test.questions?.length ?? 0,
     answeredCount: details.filter(isAnswered).length,
     createdAt: new Date(submission.createdAt).toISOString(),
+  };
+}
+
+/**
+ * @param {unknown} reference
+ * @returns {string | null}
+ */
+function referenceId(reference) {
+  if (reference === null || reference === undefined) {
+    return null;
+  }
+
+  if (typeof reference === 'object' && reference._id !== undefined) {
+    return String(reference._id);
+  }
+
+  return String(reference);
+}
+
+/**
+ * @param {object} detail
+ * @param {Map<string, string | null>} prompts
+ * @returns {object}
+ */
+function serializeLecturerDetail(detail, prompts = new Map()) {
+  const questionId = String(detail.questionId);
+
+  return {
+    questionId,
+    skill: detail.skill,
+    part: detail.part,
+    questionType: detail.questionType,
+    prompt: prompts.get(questionId) ?? null,
+    submittedAnswer: detail.submittedAnswer ?? null,
+    mediaUrl: detail.mediaUrl ?? null,
+    wordCount: detail.wordCount ?? 0,
+    isCorrect: detail.isCorrect ?? null,
+    autoScore: detail.autoScore ?? 0,
+    lecturerScore: detail.lecturerScore ?? null,
+    lecturerFeedback: detail.lecturerFeedback ?? null,
+  };
+}
+
+/**
+ * Lecturer-facing allowlist serializer. Non-diagnostic submissions never carry
+ * `cefr`; the grade handler appends it after a diagnostic evaluation.
+ *
+ * @param {object} submission
+ * @returns {object}
+ */
+function serializeLecturerSubmission(submission) {
+  const details = submission.details ?? [];
+  const student =
+    submission.student && typeof submission.student === 'object' ? submission.student : null;
+  const test = submission.test && typeof submission.test === 'object' ? submission.test : null;
+  const prompts = new Map(
+    (test?.questions ?? []).map((question) => [String(question._id), question.prompt ?? null])
+  );
+
+  return {
+    id: String(submission._id),
+    status: submission.status,
+    student: {
+      id: referenceId(submission.student),
+      name: student?.name ?? null,
+      email: student?.email ?? null,
+    },
+    test: {
+      id: referenceId(submission.test),
+      title: test?.title ?? null,
+      type: test?.type ?? null,
+    },
+    autoScore: submission.autoScore ?? 0,
+    manualScore: submission.manualScore ?? null,
+    totalScore: submission.totalScore ?? null,
+    skillScores: {
+      core: submission.skillScores?.core ?? 0,
+      reading: submission.skillScores?.reading ?? 0,
+      listening: submission.skillScores?.listening ?? 0,
+      writing: submission.skillScores?.writing ?? null,
+      speaking: submission.skillScores?.speaking ?? null,
+    },
+    questionCount: details.length,
+    answeredCount: details.filter(isAnswered).length,
+    details: details.map((detail) => serializeLecturerDetail(detail, prompts)),
+    createdAt: new Date(submission.createdAt).toISOString(),
+    updatedAt: new Date(submission.updatedAt ?? submission.createdAt).toISOString(),
   };
 }
 
@@ -152,10 +251,118 @@ function uploadAudio(request, response) {
   return response.status(201).json({ mediaUrl: `${PUBLIC_AUDIO_PATH}/${request.file.filename}` });
 }
 
+/**
+ * GET /api/submissions/lecturer/pending
+ *
+ * Lists `pending_review` submissions oldest first (FIFO) with the student, the
+ * test summary, and per-question details an lecturer needs to grade.
+ *
+ * @param {import('express').Request} _request
+ * @param {import('express').Response} response
+ * @returns {Promise<void>}
+ */
+async function listPendingSubmissions(_request, response) {
+  const submissions = await Submission.find({ status: PENDING_STATUS })
+    .sort(PENDING_QUEUE_SORT)
+    .populate('student', LECTURER_STUDENT_POPULATE)
+    .populate('test', LECTURER_TEST_POPULATE)
+    .lean();
+  const payload = submissions.map(serializeLecturerSubmission);
+
+  return response.status(200).json({ submissions: payload, count: payload.length });
+}
+
+/**
+ * PATCH /api/submissions/:id/grade
+ *
+ * Applies validated per-question lecturer marks, derives the manual and total
+ * scores, transitions the submission to `completed`, and updates the student
+ * CEFR baseline when a fully assessed diagnostic is graded.
+ *
+ * @param {import('express').Request} request
+ * @param {import('express').Response} response
+ * @returns {Promise<void>}
+ */
+async function gradeSubmission(request, response) {
+  const submissionId = request.params.id;
+
+  if (!isObjectId(submissionId)) {
+    return response.status(400).json({ error: INVALID_IDENTIFIER });
+  }
+
+  const body = validateGradeBody(request.body);
+
+  if (body.errors.length > 0) {
+    return response.status(400).json({ error: VALIDATION_FAILED, details: body.errors });
+  }
+
+  const existing = await Submission.findById(submissionId)
+    .populate('student', LECTURER_STUDENT_POPULATE)
+    .populate('test', LECTURER_TEST_POPULATE)
+    .lean();
+
+  if (!existing) {
+    return response.status(404).json({ error: SUBMISSION_NOT_FOUND });
+  }
+
+  if (existing.status !== PENDING_STATUS) {
+    return response.status(409).json({ error: SUBMISSION_NOT_PENDING });
+  }
+
+  const graded = applyGrades(existing, body.value.grades);
+
+  if (graded.errors.length > 0) {
+    return response.status(400).json({ error: VALIDATION_FAILED, details: graded.errors });
+  }
+
+  const updated = await Submission.findOneAndUpdate(
+    { _id: submissionId, status: PENDING_STATUS },
+    { $set: graded.value },
+    { returnDocument: 'after', runValidators: true }
+  )
+    .populate('student', LECTURER_STUDENT_POPULATE)
+    .populate('test', LECTURER_TEST_POPULATE)
+    .lean();
+
+  if (!updated) {
+    return response.status(409).json({ error: SUBMISSION_NOT_PENDING });
+  }
+
+  let placement = null;
+
+  if (updated.test?.type === 'diagnostic') {
+    const details = updated.details ?? [];
+    const fullyAssessed = CEFR_SKILLS.every((skill) =>
+      details.some((detail) => detail.skill === skill)
+    );
+
+    if (fullyAssessed) {
+      placement = await evaluateDiagnosticForUser(referenceId(updated.student), {
+        core: updated.skillScores.core,
+        reading: updated.skillScores.reading,
+        listening: updated.skillScores.listening,
+        writing: updated.skillScores.writing,
+        speaking: updated.skillScores.speaking,
+      });
+    }
+  }
+
+  return response.status(200).json({
+    ...serializeLecturerSubmission(updated),
+    cefr: placement?.evaluation ?? null,
+    currentLevel: placement?.user?.currentLevel ?? null,
+  });
+}
+
 module.exports = {
   ANSWER_KEY_PROJECTION,
   AUDIO_FILE_REQUIRED,
+  PENDING_QUEUE_SORT,
   createSubmission,
+  gradeSubmission,
+  listPendingSubmissions,
+  serializeLecturerDetail,
+  serializeLecturerSubmission,
   serializeSubmission,
   uploadAudio,
 };

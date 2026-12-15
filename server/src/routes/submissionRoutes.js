@@ -1,10 +1,15 @@
 const router = require('express').Router();
 
 const { audioUploadSingle } = require('../config/audioUpload');
-const { createSubmission, uploadAudio } = require('../controllers/submissionController');
+const {
+  createSubmission,
+  gradeSubmission,
+  listPendingSubmissions,
+  uploadAudio,
+} = require('../controllers/submissionController');
 const { verifyToken, authorizeRoles } = require('../middleware/authMiddleware');
 
-// The literal upload path stays ahead of any future "/:id" route.
+// Literal paths stay ahead of any future "/:id" route.
 router.post(
   '/upload-audio',
   verifyToken,
@@ -12,6 +17,13 @@ router.post(
   audioUploadSingle,
   uploadAudio
 );
+router.get(
+  '/lecturer/pending',
+  verifyToken,
+  authorizeRoles('lecturer', 'admin'),
+  listPendingSubmissions
+);
+router.patch('/:id/grade', verifyToken, authorizeRoles('lecturer', 'admin'), gradeSubmission);
 router.post('/', verifyToken, authorizeRoles('student'), createSubmission);
 
 module.exports = router;

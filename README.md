@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 4 - AG-405 Speaking capture and upload complete.**
+> **Status: Sprint 4 - AG-406 lecturer queue and grade endpoints complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -77,8 +77,13 @@ seed:demo` now builds a reproducible demo database from source: three role
 > Contract accepts. The exam runner now records `audio_record` answers with
 > `MediaRecorder`, blocks oversize captures with the TC06 message before the
 > request, uploads immediately, keeps the returned URL in `ExamViewState`, and
-> sends it as `mediaUrl` beside `submittedAnswer: null`; the lecturer review
-> flow remains.
+> sends it as `mediaUrl` beside `submittedAnswer: null`.
+> `GET /api/submissions/lecturer/pending` now lists `pending_review` attempts
+> oldest first with the student, test, prompts, essay text, and audio URLs, and
+> `PATCH /api/submissions/:id/grade` validates per-question lecturer marks and
+> feedback, folds them into writing/speaking module scores, computes
+> `manualScore` and `totalScore`, completes the submission, and updates the CEFR
+> baseline for a fully assessed diagnostic. The lecturer workspace UI remains.
 
 ---
 
@@ -93,6 +98,7 @@ seed:demo` now builds a reproducible demo database from source: three role
 - [Test detail API](#test-detail-api)
 - [Submission API](#submission-api)
 - [Audio upload API](#audio-upload-api)
+- [Lecturer queue and grade API](#lecturer-queue-and-grade-api)
 - [Diagnostic evaluation](#diagnostic-evaluation)
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
@@ -597,9 +603,133 @@ both: a rejected request leaves the upload directory empty, and the exact
 Recordings are public capability URLs: the 128-bit UUID makes them unguessable,
 but anyone holding the URL can play the file. That keeps the lecturer player
 simple before a submission/ownership link exists. Orphaned files from abandoned
-attempts are not swept in this ticket; the exam runner now performs the client
-capture and upload in AG-405, and the lecturer review flow remains separate FR05
-work.
+attempts are not swept in this ticket; the exam runner performs the client
+capture and upload in AG-405, and the lecturer review UI remains separate work.
+
+## Lecturer queue and grade API
+
+| Method  | Path                                | Access                | Success                                    |
+| ------- | ----------------------------------- | --------------------- | ------------------------------------------ |
+| `GET`   | `/api/submissions/lecturer/pending` | Lecturer or admin JWT | `200 { "submissions": [...], "count": N }` |
+| `PATCH` | `/api/submissions/:id/grade`        | Lecturer or admin JWT | `200` updated lecturer submission          |
+
+Students receive `403 { "error": "Forbidden" }` on both routes (STP TC03's
+security boundary; the shared guard uses the project-wide message rather than the
+STP's literal wording), and missing/invalid tokens receive `401`.
+
+`GET /api/submissions/lecturer/pending` reads `status: 'pending_review'` sorted
+oldest first (`{ createdAt: 1, _id: 1 }`, matching the index and #0020 FIFO
+rule), populates the student (`name email`) and test (`title type` plus question
+ids/prompts), and returns one allowlisted entry per attempt:
+
+```json
+{
+  "id": "6b20e840c8c53422876d0395",
+  "status": "pending_review",
+  "student": {
+    "id": "6b18c0034ec3d013d176d5c1",
+    "name": "Amina Yusuf",
+    "email": "student@aptisgo.demo"
+  },
+  "test": { "id": "6b18c0034ec3d013d176d5dc", "title": "Mock Exam B2 (demo)", "type": "mock" },
+  "autoScore": 88,
+  "manualScore": null,
+  "totalScore": null,
+  "skillScores": { "core": 50, "reading": 13, "listening": 25, "writing": null, "speaking": null },
+  "questionCount": 8,
+  "answeredCount": 8,
+  "details": [
+    {
+      "questionId": "6b18c0034ec3d013d176d5e3",
+      "skill": "writing",
+      "part": 4,
+      "questionType": "essay_text",
+      "prompt": "Write an email to a language school asking about evening classes. Include your goals and ask two questions.",
+      "submittedAnswer": "Dear language school, ...",
+      "mediaUrl": null,
+      "wordCount": 12,
+      "isCorrect": null,
+      "autoScore": 0,
+      "lecturerScore": null,
+      "lecturerFeedback": null
+    }
+  ],
+  "createdAt": "2026-12-15T09:00:00.000Z",
+  "updatedAt": "2026-12-15T09:00:00.000Z"
+}
+```
+
+An empty queue is `200 { "submissions": [], "count": 0 }`. Deleting or
+unpopulating a student/test reference leaves the nested name/title/prompt `null`
+instead of failing the whole queue. Answer keys, `__v`, and raw Mongo ids are
+never serialized.
+
+`PATCH /api/submissions/:id/grade` accepts per-question marks:
+
+```json
+{
+  "grades": [
+    {
+      "questionId": "6b18c0034ec3d013d176d5e3",
+      "lecturerScore": 38,
+      "lecturerFeedback": "Clear structure; add a closing line."
+    },
+    {
+      "questionId": "6b18c0034ec3d013d176d5e4",
+      "lecturerScore": 44
+    }
+  ]
+}
+```
+
+| Rule               | Value                                                           |
+| ------------------ | --------------------------------------------------------------- |
+| `grades`           | non-empty array of JSON objects                                 |
+| `questionId`       | 24-hex id of a manual detail in that submission, once each      |
+| `lecturerScore`    | finite number `0-50`                                            |
+| `lecturerFeedback` | optional string, max 2,000 chars, trimmed; blank becomes `null` |
+
+Every manual detail must be graded: a detail whose `skill` is `writing` or
+`speaking`, or whose `questionType` is `short_fields`, `essay_text`, or
+`audio_record`, matching the auto-marking manual rule. Auto-marked details,
+unknown question ids, duplicates, and missing manual details return
+`400 Validation failed` with `details[]`. Because marking stores a detail for
+every question, a skipped essay or recording must also receive a score (use `0`).
+
+Server-side score derivation:
+
+- `skillScores.writing` = `round(mean(writing detail scores))` when writing
+  details exist; `skillScores.speaking` = `round(mean(speaking detail scores))`
+  when speaking details exist; absent manual skills stay `null`.
+- `manualScore = (writing ?? 0) + (speaking ?? 0)` (0-100).
+- `totalScore = reading + listening + (writing ?? 0) + (speaking ?? 0)` (0-200);
+  Core is excluded, consistent with auto-marking.
+- `status` becomes `completed`; auto-marked scores and details are untouched.
+- The write is `findOneAndUpdate({ _id, status: 'pending_review' }, { $set: ... },
+{ returnDocument: 'after', runValidators: true })`, so a concurrent or repeated
+  grade loses the race and returns `409 Submission is not pending review`.
+
+Failures:
+
+| Status | Body                                                 | When                                                          |
+| ------ | ---------------------------------------------------- | ------------------------------------------------------------- |
+| `400`  | `{ "error": "Invalid identifier" }`                  | `:id` is not a 24-hex ObjectId                                |
+| `400`  | `{ "error": "Validation failed", "details": [...] }` | malformed body or grades that do not match the manual details |
+| `401`  | `{ "error": "Authentication required" }`             | missing/invalid token                                         |
+| `403`  | `{ "error": "Forbidden" }`                           | student token                                                 |
+| `404`  | `{ "error": "Submission not found" }`                | unknown submission id                                         |
+| `409`  | `{ "error": "Submission is not pending review" }`    | already completed/in-progress, or another grade won the race  |
+
+A successful response returns the updated lecturer submission (status
+`completed`, derived scores, persisted `lecturerScore`/`lecturerFeedback`, and
+joined prompts) plus `cefr` and `currentLevel`. Non-diagnostic submissions return
+`cefr: null` and `currentLevel: null`. When the submission's test is a
+`diagnostic` whose details cover all four CEFR skills (`reading`, `listening`,
+`writing`, `speaking`), the response appends the full `cefr` profile and the
+persisted `currentLevel`, and `User.currentLevel` is updated via
+`evaluateDiagnosticForUser`. A diagnostic missing one of those skills is still
+graded but keeps its existing provisional baseline (`cefr: null`,
+`currentLevel: null`).
 
 ## Diagnostic evaluation
 
@@ -1003,7 +1133,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 
 **Planned (see the SAD and ADS documents):**
 
-- React Query, the lecturer review queue, and the admin workspace.
+- React Query, the lecturer workspace UI, and the admin workspace.
 
 ## Repository layout
 
@@ -1066,12 +1196,13 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/routes/authRoutes.js     # /api/auth router
 │   ├── src/routes/goalRoutes.js     # /api/goals router
 │   ├── src/routes/studyPlanRoutes.js # /api/study-plans router
-│   ├── src/routes/submissionRoutes.js # /api/submissions upload + create router
+│   ├── src/routes/submissionRoutes.js # /api/submissions upload, create, queue, grade
 │   ├── src/routes/testRoutes.js     # /api/tests list, placement, and detail router
 │   ├── src/seeds/demoData.js        # demo accounts, question bank, deterministic ids
 │   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
 │   ├── src/services/diagnosticEvaluationService.js # CEFR mapping + user level (full + placement)
+│   ├── src/services/gradingService.js # per-question lecturer grades → skill/manual/total scores
 │   ├── src/services/roadmapGenerator.js # remaining days + daily task rotation
 │   ├── src/services/studyPlanProgress.js # derived task/plan/roadmap progress
 │   ├── src/services/studyPlanSchedule.js # UTC day resolution for /today
@@ -1081,7 +1212,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/validators/goalValidator.js    # goal body and cadence validation
 │   ├── src/validators/objectIdValidator.js # shared 24-hex ObjectId Contract
 │   ├── src/validators/studyPlanValidator.js # task id and completion validation
-│   ├── src/validators/submissionValidator.js # body and per-question answer validation
+│   ├── src/validators/submissionValidator.js # submission body, answers, and grade body validation
 │   ├── src/validators/testListQueryValidator.js # list type filter and placement alias
 │   ├── uploads/audio/                # runtime recordings (gitignored)
 │   ├── eslint.config.js             # Node globals
@@ -1120,7 +1251,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0029-placement-cefr-close.md
 │   ├── #0030-test-list-endpoint.md
 │   ├── #0031-audio-upload-endpoint.md
-│   └── #0032-speaking-capture-upload.md
+│   ├── #0032-speaking-capture-upload.md
+│   └── #0033-lecturer-queue-and-grade-endpoints.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1145,6 +1277,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── goal-routes.test.js          # student-only goal route and 400 Contracts
 │   ├── goal-study-plan.integration.test.js  # opt-in goal uniqueness and task state
 │   ├── goal-validator.test.js       # goal body, certificate, and cadence validation
+│   ├── grading-service.test.js      # manual-detection, per-skill averaging, score derivation
 │   ├── jest/
 │   │   └── auth-controller.test.js  # TC01-TC03 controller/middleware units
 │   ├── jwt.test.js                  # claims, expiry, tamper rejection
@@ -1164,7 +1297,11 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── study-plan-routes.test.js    # student-only task toggle and 400 Contracts
 │   ├── study-plan-task-completion.integration.test.js # opt-in toggle + progress round-trip
 │   ├── study-plan-validator.test.js # completion boolean and 24-hex task id
+│   ├── submission-grade-validator.test.js # grade body shape, score bounds, feedback cap
 │   ├── submission-latency-profile.integration.test.js # opt-in NFR01 latency percentiles
+│   ├── submission-lecturer-controller.test.js # queue serializer, grade flow, CEFR wiring
+│   ├── submission-lecturer-routes.test.js # TC03 guard, validation, 404/409/200 Contracts
+│   ├── submission-lecturer.integration.test.js # opt-in TC07 queue → TC08 grade → CEFR flow
 │   ├── support/
 │   │   └── latencyStats.js           # shared percentile helper for the profile
 │   ├── test-list-controller.test.js # list query, projection, summary, empty result
@@ -1433,8 +1570,9 @@ postman collection run postman/collections/aptis-go-auth \
 
 The collection runs five requests and 11 assertions. It covers TC01
 registration, TC02 duplicate email, TC03 login, and the two login negatives.
-The STP's lecturer-workspace `403` is covered by the Jest `authorizeRoles`
-test until `/api/submissions/lecturer/pending` exists.
+The STP's lecturer-workspace `403` is covered against the real
+`/api/submissions/lecturer/pending` route by `tests/submission-lecturer-routes.test.js`
+and the integration suite; the shared guard returns `{ "error": "Forbidden" }`.
 
 ### Open the prototype
 
@@ -1451,83 +1589,88 @@ built with Vite for production.
 
 ## Testing
 
-| Suite                         | Command                                                                                 | Scope                                                                                                                 |
-| ----------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Contract                      | `node --test "tests/*.test.js"`                                                         | Core scaling, full and partial CEFR profiles, borderline elevation, question validation, word limits, timers, plays   |
-| Scaffold                      | `node --test "tests/*.test.js"`                                                         | Client/server paths, manifest scripts and engines, flat ESLint configs, Prettier Contract                             |
-| Server health                 | `node --test "tests/*.test.js"`                                                         | `GET /api/health` response Contract, 404 Contract, hidden Express fingerprint                                         |
-| Database                      | `node --test "tests/*.test.js"`                                                         | Pool defaults and bounds, URI scheme rejection, safe disconnect                                                       |
-| User schema                   | `node --test "tests/*.test.js"`                                                         | Required fields, email normalization, enums, indexes, password hashing, JSON redaction                                |
-| Test schema                   | `node --test "tests/*.test.js"`                                                         | Embedded question arrays, enums, defaults, nested answer hiding, `type` + placement indexes                           |
-| Placement routes              | `node --test "tests/*.test.js"`                                                         | Student-only JWT guard, lecturer/admin `403`, and placement index Contract                                            |
-| Placement controller          | `node --test "tests/*.test.js"`                                                         | `404 Placement test not found` when no published diagnostic exists                                                    |
-| ObjectId validator            | `node --test "tests/*.test.js"`                                                         | 24-hex accept, string-only rule, rejection of instance/buffer/non-hex values                                          |
-| Test detail controller        | `node --test "tests/*.test.js"`                                                         | `400` without a DB read, published-only filter, answer exclusion, `404`, `200`, allowlist serializer                  |
-| Test detail routes            | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, invalid id `400`, `/placement` precedence                                   |
-| Test list validator           | `node --test "tests/*.test.js"`                                                         | Optional type, canonical values, placement alias, unknown/empty/repeated rejection                                    |
-| Test list controller          | `node --test "tests/*.test.js"`                                                         | 400 before DB, published filter, alias mapping, projection, sort, summary, empty list                                 |
-| Test list routes              | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, type `400`, envelope, `/placement` + `/:id` precedence                      |
-| Diagnostic evaluation         | `node --test "tests/*.test.js"`                                                         | 0-50 validation, A1-C1 boundaries, Core modifier, lowest-skill resolution, partial placement mode                     |
-| Goal validator                | `node --test "tests/*.test.js"`                                                         | Deadline presence, certificate enum, cadence bounds, defaults                                                         |
-| Roadmap generator             | `node --test "tests/*.test.js"`                                                         | Date-only parsing, past/too-far rejection, remaining days, task rotation, caps                                        |
-| Goal routes                   | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, body and deadline `400` Contracts                                           |
-| Goal schema                   | `node --test "tests/*.test.js"`                                                         | Target certificate enum, deadline cast, defaults, unique student index                                                |
-| StudyPlan schema              | `node --test "tests/*.test.js"`                                                         | Embedded daily tasks, skill enum, points/completion defaults, unique student/day index                                |
-| Study plan progress           | `node --test "tests/*.test.js"`                                                         | One-decimal percent, clamping, zero totals, point totals, non-boolean completion flags                                |
-| Study plan validator          | `node --test "tests/*.test.js"`                                                         | Boolean-only `isCompleted`, JSON-object body, 24-hex task id rule                                                     |
-| Study plan routes             | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, invalid id `400`, body `400` Contracts                                      |
-| Study plan schedule           | `node --test "tests/*.test.js"`                                                         | UTC day derivation, midnight rollover, clamping to stored days, invalid input                                         |
-| Study plan today              | `node --test "tests/*.test.js"`                                                         | `GET /api/study-plans/today` payload, `404` paths, cross-student isolation, stale-goal clamp                          |
-| Submission schema             | `node --test "tests/*.test.js"`                                                         | Required refs, status enum, score defaults/bounds, detail enums, word count, feedback cap, indexes, Contracts         |
-| Submission integration        | `node --test "tests/*.test.js"`                                                         | Opt-in detail persistence, null grading scores, lecturer score/feedback update                                        |
-| Auto-marking service          | `node --test "tests/*.test.js"`                                                         | Per-type marks, dropdown partial credit, 0-50 scaling, rounding, status, total score, determinism                     |
-| Submission validator          | `node --test "tests/*.test.js"`                                                         | Body ids, per-type answer shapes, duplicate/unknown questions, mediaUrl exclusivity, length caps                      |
-| Submission controller         | `node --test "tests/*.test.js"`                                                         | 400 before the DB, answer-key projection, published-only lookup, 404, persisted result, diagnostic CEFR, summary      |
-| Submission routes             | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, body `400`, unknown test `404`                                              |
-| Auth validator                | `node --test "tests/*.test.js"`                                                         | Register/login normalization, bounds, forced server fields                                                            |
-| JWT                           | `node --test "tests/*.test.js"`                                                         | Claims, expiry, tamper/wrong-secret rejection, secret strength                                                        |
-| Auth routes                   | `node --test "tests/*.test.js"`                                                         | 400 Contracts for register/login without a database                                                                   |
-| RBAC middleware               | `node --test "tests/*.test.js"`                                                         | Bearer parsing, invalid/expired tokens, role allow/deny, 401/403 Contracts, config errors                             |
-| NoSQL sanitizer               | `node --test "tests/*.test.js"`                                                         | Operator/dotted-key rewriting, nested body data, Express 5 compatibility, ordinary requests                           |
-| Error handler                 | `node --test "tests/*.test.js"`                                                         | JSON parse, payload limit, validation, cast, duplicate key, generic 500, headersSent, 404 Contract                    |
-| Audio upload config           | `node --test "tests/*.test.js"`                                                         | 10 MB cap, MIME normalization/alias, UUID filenames, env-resolved directory                                           |
-| Audio upload routes           | `node --test "tests/*.test.js"`                                                         | Student guard, 400/403/413 Contracts, 10 MB boundary, unsafe names, static type/CORP                                  |
-| Speaking recorder rules       | `npm run test:ui`                                                                       | JayContract timers, MIME/base/extension, 10 MB cap, TC06 string, filename and URL guards                              |
-| Auth validation               | `npm run test:ui`                                                                       | Any-email acceptance, password/student-ID bounds, role and consent rules                                              |
-| Auth portal                   | `npm run test:ui`                                                                       | `/login`, `/register`, role mismatch, API calls, session save, redirects, sign out                                    |
-| Axios client                  | `npm run test:ui`                                                                       | Bearer request header, 401 session clearing, server/network `ApiError` normalization                                  |
-| Auth context                  | `npm run test:ui`                                                                       | Session restore, login/register, logout, role mismatch, 401 state reset                                               |
-| Protected routes              | `npm run test:ui`                                                                       | Unauthenticated redirect, wrong-role denial, allowed roles, role-home redirect, access-denied recovery                |
-| Placement ViewState           | `npm run test:ui`                                                                       | Answer keys, dropdown completion, navigation clamping, finish gate, result hydration, submit mapping                  |
-| Placement screen              | `npm run test:ui`                                                                       | Test load, navigation, answer retention, unanswerable notice, submit + CEFR result, retry, stored result              |
-| Goal cadence                  | `npm run test:ui`                                                                       | UTC end-of-day parsing, remaining days, tasks per day, preview caps, API validation messages                          |
-| Goal ViewState                | `npm run test:ui`                                                                       | B1/B2 targets, deadline and minutes validation, submit/success/error transitions                                      |
-| Goal screen                   | `npm run test:ui`                                                                       | B1/B2 selector, deadline picker, blocked submissions, request body, roadmap summary, server details, captured answers |
-| Dashboard ViewState           | `npm run test:ui`                                                                       | Payload validation, load/empty/error transitions, pending lock, confirmed task updates, day summary                   |
-| Dashboard screen              | `npm run test:ui`                                                                       | Today checklist, progress bars, PATCH toggle, pending lock, failed toggle, empty state, retry, completion message     |
-| Exam ViewState                | `npm run test:ui`                                                                       | Payload validation, deadline math, countdown, shuffle, flags, palette, plays, audio URLs, payload/storage             |
-| Exam screen                   | `npm run test:ui`                                                                       | Load + countdown, palette totals, flag toggles, jump/focus, exact POST body, auto-submit once, restore                |
-| Speaking recorder screen      | `npm run test:ui`                                                                       | Prep/record timers, auto-stop, multipart upload, TC06 block, retry/re-record, permission, busy guard, restored URL    |
-| Listening player              | `npm run test:ui`                                                                       | Two-play cap, pause/resume, post-end replay, disabled control, blocked autoplay, restored counts, JayContract parity  |
-| Exam save buffer              | `npm run test:ui`                                                                       | Debounce collapse, newest-state write, flush without double write, dispose, snapshot subscriptions, factory guards    |
-| Submit confirmation           | `npm run test:ui`                                                                       | Summary counts, unanswered warning, default focus, Tab trap, Escape/backdrop cancel, focus return, confirm posts once |
-| Auth unit (TC01–TC03)         | `npm run test:jest`                                                                     | Register happy/validation/duplicate, login happy/negative, lecturer role guard                                        |
-| Auth API (TC01–TC03)          | `postman collection run postman/collections/aptis-go-auth`                              | Live registration, duplicate email, login, wrong password, unknown email; 11 assertions                               |
-| Auth round-trip               | `MONGODB_TEST_URI=... node --test tests/auth.integration.test.js`                       | Register 201, role forcing, bcrypt, duplicate 409, login 200/401, token claims                                        |
-| Mongo round-trip              | `MONGODB_TEST_URI=... node --test tests/user-repository.integration.test.js`            | Real MongoDB save, bcrypt hash, `UNTESTED` default, duplicate-email rejection                                         |
-| Test round-trip               | `MONGODB_TEST_URI=... node --test tests/test-repository.integration.test.js`            | Default read omits embedded answers; explicit projection returns them for grading                                     |
-| Goal/plan round-trip          | `MONGODB_TEST_URI=... node --test tests/goal-study-plan.integration.test.js`            | Unique goal per student; embedded task defaults and completion persistence                                            |
-| Goal roadmap round-trip       | `MONGODB_TEST_URI=... node --test tests/goal-roadmap.integration.test.js`               | Goal upsert, remaining-day plans, task rotation, no duplicate days, past-deadline preservation                        |
-| Placement round-trip          | `MONGODB_TEST_URI=... node --test tests/placement.integration.test.js`                  | 50-question diagnostic, hidden answers, one query, <500 ms response (NFR01)                                           |
-| Test detail round-trip        | `MONGODB_TEST_URI=... node --test tests/test-detail.integration.test.js`                | Published test by id, unpublished/unknown `404`, hidden nested answers, one query, <500 ms                            |
-| Test list round-trip          | `MONGODB_TEST_URI=... node --test tests/test-list.integration.test.js`                  | Published-only list, type filter + alias, newest-first order, hidden answers, one query, <500 ms                      |
-| Submission marking round-trip | `MONGODB_TEST_URI=... node --test tests/submission-marking.integration.test.js`         | Mixed/objective attempts, stored details, deterministic retakes, one query, <500 ms (FR04/NFR01)                      |
-| Latency stats                 | `node --test tests/latency-stats.test.js`                                               | Nearest-rank p50/p90/p95/p99, single sample, unsorted input, fractional ms, empty/invalid rejection                   |
-| Submission latency profile    | `MONGODB_TEST_URI=... node --test tests/submission-latency-profile.integration.test.js` | 40 sequential + 5 VUs × 8 writes, full percentile report, one read per request, p95 < 500 ms gate (NFR01)             |
-| Demo seed data                | `node --test tests/seed-demo-data.test.js`                                              | Account roles, question shapes, seven-type coverage, stable ids, CLI flags, loopback-host guard                       |
-| Demo seed round-trip          | `MONGODB_TEST_URI=... node --test tests/seed-demo.integration.test.js`                  | Double-run idempotency, bcrypt passwords, unchanged ids, no duplicate papers, dry-run writes nothing                  |
-| Diagnostic round-trip         | `MONGODB_TEST_URI=... node --test tests/diagnostic-evaluation.integration.test.js`      | Full and placement `User.currentLevel` persistence, provisional profile, non-mutation, 404 user                       |
-| Task completion round-trip    | `MONGODB_TEST_URI=... node --test tests/study-plan-task-completion.integration.test.js` | Embedded flag persistence, plan/roadmap percentages, idempotent retry, cross-student `404`                            |
+| Suite                         | Command                                                                                 | Scope                                                                                                                   |
+| ----------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Contract                      | `node --test "tests/*.test.js"`                                                         | Core scaling, full and partial CEFR profiles, borderline elevation, question validation, word limits, timers, plays     |
+| Scaffold                      | `node --test "tests/*.test.js"`                                                         | Client/server paths, manifest scripts and engines, flat ESLint configs, Prettier Contract                               |
+| Server health                 | `node --test "tests/*.test.js"`                                                         | `GET /api/health` response Contract, 404 Contract, hidden Express fingerprint                                           |
+| Database                      | `node --test "tests/*.test.js"`                                                         | Pool defaults and bounds, URI scheme rejection, safe disconnect                                                         |
+| User schema                   | `node --test "tests/*.test.js"`                                                         | Required fields, email normalization, enums, indexes, password hashing, JSON redaction                                  |
+| Test schema                   | `node --test "tests/*.test.js"`                                                         | Embedded question arrays, enums, defaults, nested answer hiding, `type` + placement indexes                             |
+| Placement routes              | `node --test "tests/*.test.js"`                                                         | Student-only JWT guard, lecturer/admin `403`, and placement index Contract                                              |
+| Placement controller          | `node --test "tests/*.test.js"`                                                         | `404 Placement test not found` when no published diagnostic exists                                                      |
+| ObjectId validator            | `node --test "tests/*.test.js"`                                                         | 24-hex accept, string-only rule, rejection of instance/buffer/non-hex values                                            |
+| Test detail controller        | `node --test "tests/*.test.js"`                                                         | `400` without a DB read, published-only filter, answer exclusion, `404`, `200`, allowlist serializer                    |
+| Test detail routes            | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, invalid id `400`, `/placement` precedence                                     |
+| Test list validator           | `node --test "tests/*.test.js"`                                                         | Optional type, canonical values, placement alias, unknown/empty/repeated rejection                                      |
+| Test list controller          | `node --test "tests/*.test.js"`                                                         | 400 before DB, published filter, alias mapping, projection, sort, summary, empty list                                   |
+| Test list routes              | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, type `400`, envelope, `/placement` + `/:id` precedence                        |
+| Diagnostic evaluation         | `node --test "tests/*.test.js"`                                                         | 0-50 validation, A1-C1 boundaries, Core modifier, lowest-skill resolution, partial placement mode                       |
+| Goal validator                | `node --test "tests/*.test.js"`                                                         | Deadline presence, certificate enum, cadence bounds, defaults                                                           |
+| Roadmap generator             | `node --test "tests/*.test.js"`                                                         | Date-only parsing, past/too-far rejection, remaining days, task rotation, caps                                          |
+| Goal routes                   | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, body and deadline `400` Contracts                                             |
+| Goal schema                   | `node --test "tests/*.test.js"`                                                         | Target certificate enum, deadline cast, defaults, unique student index                                                  |
+| StudyPlan schema              | `node --test "tests/*.test.js"`                                                         | Embedded daily tasks, skill enum, points/completion defaults, unique student/day index                                  |
+| Study plan progress           | `node --test "tests/*.test.js"`                                                         | One-decimal percent, clamping, zero totals, point totals, non-boolean completion flags                                  |
+| Study plan validator          | `node --test "tests/*.test.js"`                                                         | Boolean-only `isCompleted`, JSON-object body, 24-hex task id rule                                                       |
+| Study plan routes             | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, invalid id `400`, body `400` Contracts                                        |
+| Study plan schedule           | `node --test "tests/*.test.js"`                                                         | UTC day derivation, midnight rollover, clamping to stored days, invalid input                                           |
+| Study plan today              | `node --test "tests/*.test.js"`                                                         | `GET /api/study-plans/today` payload, `404` paths, cross-student isolation, stale-goal clamp                            |
+| Submission schema             | `node --test "tests/*.test.js"`                                                         | Required refs, status enum, score defaults/bounds, detail enums, word count, feedback cap, indexes, Contracts           |
+| Submission integration        | `node --test "tests/*.test.js"`                                                         | Opt-in detail persistence, null grading scores, lecturer score/feedback update                                          |
+| Auto-marking service          | `node --test "tests/*.test.js"`                                                         | Per-type marks, dropdown partial credit, 0-50 scaling, rounding, status, total score, determinism                       |
+| Submission validator          | `node --test "tests/*.test.js"`                                                         | Body ids, per-type answer shapes, duplicate/unknown questions, mediaUrl exclusivity, length caps; grade body rules      |
+| Submission controller         | `node --test "tests/*.test.js"`                                                         | 400 before the DB, answer-key projection, published-only lookup, 404, persisted result, diagnostic CEFR, summary        |
+| Submission routes             | `node --test "tests/*.test.js"`                                                         | Student-only guard, lecturer/admin `403`, body `400`, unknown test `404`                                                |
+| Grade validator               | `node --test "tests/*.test.js"`                                                         | Grades array shape, 24-hex ids, 0-50 finite scores, optional/trimmed feedback, 2,000-char cap, ignored client totals    |
+| Grading service               | `node --test "tests/*.test.js"`                                                         | Manual-detail mirror, per-skill rounded mean, manual/total scores, unknown/auto/duplicate/missing grade errors          |
+| Lecturer controller           | `node --test "tests/*.test.js"`                                                         | Queue filter/sort/populate/serializer, 404/409/race, persistence, diagnostic CEFR update and partial-skill skip         |
+| Lecturer routes               | `node --test "tests/*.test.js"`                                                         | Bearer/student `403` on both routes (TC03), admin allowed, invalid id/body `400`, unknown submission `404`, PATCH `200` |
+| Lecturer integration          | `node --test "tests/*.test.js"`                                                         | Opt-in TC07 pending queue with prompts, FIFO order, TC08 completion, conflict, diagnostic CEFR baseline swap            |
+| Auth validator                | `node --test "tests/*.test.js"`                                                         | Register/login normalization, bounds, forced server fields                                                              |
+| JWT                           | `node --test "tests/*.test.js"`                                                         | Claims, expiry, tamper/wrong-secret rejection, secret strength                                                          |
+| Auth routes                   | `node --test "tests/*.test.js"`                                                         | 400 Contracts for register/login without a database                                                                     |
+| RBAC middleware               | `node --test "tests/*.test.js"`                                                         | Bearer parsing, invalid/expired tokens, role allow/deny, 401/403 Contracts, config errors                               |
+| NoSQL sanitizer               | `node --test "tests/*.test.js"`                                                         | Operator/dotted-key rewriting, nested body data, Express 5 compatibility, ordinary requests                             |
+| Error handler                 | `node --test "tests/*.test.js"`                                                         | JSON parse, payload limit, validation, cast, duplicate key, generic 500, headersSent, 404 Contract                      |
+| Audio upload config           | `node --test "tests/*.test.js"`                                                         | 10 MB cap, MIME normalization/alias, UUID filenames, env-resolved directory                                             |
+| Audio upload routes           | `node --test "tests/*.test.js"`                                                         | Student guard, 400/403/413 Contracts, 10 MB boundary, unsafe names, static type/CORP                                    |
+| Speaking recorder rules       | `npm run test:ui`                                                                       | JayContract timers, MIME/base/extension, 10 MB cap, TC06 string, filename and URL guards                                |
+| Auth validation               | `npm run test:ui`                                                                       | Any-email acceptance, password/student-ID bounds, role and consent rules                                                |
+| Auth portal                   | `npm run test:ui`                                                                       | `/login`, `/register`, role mismatch, API calls, session save, redirects, sign out                                      |
+| Axios client                  | `npm run test:ui`                                                                       | Bearer request header, 401 session clearing, server/network `ApiError` normalization                                    |
+| Auth context                  | `npm run test:ui`                                                                       | Session restore, login/register, logout, role mismatch, 401 state reset                                                 |
+| Protected routes              | `npm run test:ui`                                                                       | Unauthenticated redirect, wrong-role denial, allowed roles, role-home redirect, access-denied recovery                  |
+| Placement ViewState           | `npm run test:ui`                                                                       | Answer keys, dropdown completion, navigation clamping, finish gate, result hydration, submit mapping                    |
+| Placement screen              | `npm run test:ui`                                                                       | Test load, navigation, answer retention, unanswerable notice, submit + CEFR result, retry, stored result                |
+| Goal cadence                  | `npm run test:ui`                                                                       | UTC end-of-day parsing, remaining days, tasks per day, preview caps, API validation messages                            |
+| Goal ViewState                | `npm run test:ui`                                                                       | B1/B2 targets, deadline and minutes validation, submit/success/error transitions                                        |
+| Goal screen                   | `npm run test:ui`                                                                       | B1/B2 selector, deadline picker, blocked submissions, request body, roadmap summary, server details, captured answers   |
+| Dashboard ViewState           | `npm run test:ui`                                                                       | Payload validation, load/empty/error transitions, pending lock, confirmed task updates, day summary                     |
+| Dashboard screen              | `npm run test:ui`                                                                       | Today checklist, progress bars, PATCH toggle, pending lock, failed toggle, empty state, retry, completion message       |
+| Exam ViewState                | `npm run test:ui`                                                                       | Payload validation, deadline math, countdown, shuffle, flags, palette, plays, audio URLs, payload/storage               |
+| Exam screen                   | `npm run test:ui`                                                                       | Load + countdown, palette totals, flag toggles, jump/focus, exact POST body, auto-submit once, restore                  |
+| Speaking recorder screen      | `npm run test:ui`                                                                       | Prep/record timers, auto-stop, multipart upload, TC06 block, retry/re-record, permission, busy guard, restored URL      |
+| Listening player              | `npm run test:ui`                                                                       | Two-play cap, pause/resume, post-end replay, disabled control, blocked autoplay, restored counts, JayContract parity    |
+| Exam save buffer              | `npm run test:ui`                                                                       | Debounce collapse, newest-state write, flush without double write, dispose, snapshot subscriptions, factory guards      |
+| Submit confirmation           | `npm run test:ui`                                                                       | Summary counts, unanswered warning, default focus, Tab trap, Escape/backdrop cancel, focus return, confirm posts once   |
+| Auth unit (TC01–TC03)         | `npm run test:jest`                                                                     | Register happy/validation/duplicate, login happy/negative, lecturer role guard                                          |
+| Auth API (TC01–TC03)          | `postman collection run postman/collections/aptis-go-auth`                              | Live registration, duplicate email, login, wrong password, unknown email; 11 assertions                                 |
+| Auth round-trip               | `MONGODB_TEST_URI=... node --test tests/auth.integration.test.js`                       | Register 201, role forcing, bcrypt, duplicate 409, login 200/401, token claims                                          |
+| Mongo round-trip              | `MONGODB_TEST_URI=... node --test tests/user-repository.integration.test.js`            | Real MongoDB save, bcrypt hash, `UNTESTED` default, duplicate-email rejection                                           |
+| Test round-trip               | `MONGODB_TEST_URI=... node --test tests/test-repository.integration.test.js`            | Default read omits embedded answers; explicit projection returns them for grading                                       |
+| Goal/plan round-trip          | `MONGODB_TEST_URI=... node --test tests/goal-study-plan.integration.test.js`            | Unique goal per student; embedded task defaults and completion persistence                                              |
+| Goal roadmap round-trip       | `MONGODB_TEST_URI=... node --test tests/goal-roadmap.integration.test.js`               | Goal upsert, remaining-day plans, task rotation, no duplicate days, past-deadline preservation                          |
+| Placement round-trip          | `MONGODB_TEST_URI=... node --test tests/placement.integration.test.js`                  | 50-question diagnostic, hidden answers, one query, <500 ms response (NFR01)                                             |
+| Test detail round-trip        | `MONGODB_TEST_URI=... node --test tests/test-detail.integration.test.js`                | Published test by id, unpublished/unknown `404`, hidden nested answers, one query, <500 ms                              |
+| Test list round-trip          | `MONGODB_TEST_URI=... node --test tests/test-list.integration.test.js`                  | Published-only list, type filter + alias, newest-first order, hidden answers, one query, <500 ms                        |
+| Submission marking round-trip | `MONGODB_TEST_URI=... node --test tests/submission-marking.integration.test.js`         | Mixed/objective attempts, stored details, deterministic retakes, one query, <500 ms (FR04/NFR01)                        |
+| Latency stats                 | `node --test tests/latency-stats.test.js`                                               | Nearest-rank p50/p90/p95/p99, single sample, unsorted input, fractional ms, empty/invalid rejection                     |
+| Submission latency profile    | `MONGODB_TEST_URI=... node --test tests/submission-latency-profile.integration.test.js` | 40 sequential + 5 VUs × 8 writes, full percentile report, one read per request, p95 < 500 ms gate (NFR01)               |
+| Demo seed data                | `node --test tests/seed-demo-data.test.js`                                              | Account roles, question shapes, seven-type coverage, stable ids, CLI flags, loopback-host guard                         |
+| Demo seed round-trip          | `MONGODB_TEST_URI=... node --test tests/seed-demo.integration.test.js`                  | Double-run idempotency, bcrypt passwords, unchanged ids, no duplicate papers, dry-run writes nothing                    |
+| Diagnostic round-trip         | `MONGODB_TEST_URI=... node --test tests/diagnostic-evaluation.integration.test.js`      | Full and placement `User.currentLevel` persistence, provisional profile, non-mutation, 404 user                         |
+| Task completion round-trip    | `MONGODB_TEST_URI=... node --test tests/study-plan-task-completion.integration.test.js` | Embedded flag persistence, plan/roadmap percentages, idempotent retry, cross-student `404`                              |
 
 TDD is mandatory: write the failing test first, confirm the failure, implement,
 then re-run. Do not weaken a test to make a suite pass.
@@ -1615,6 +1758,7 @@ gitGraph
 | `design-log/#0030-test-list-endpoint.md`                      | AG-403 test list contract and placement alias       |
 | `design-log/#0031-audio-upload-endpoint.md`                   | AG-404 Multer audio upload and 10 MB cap            |
 | `design-log/#0032-speaking-capture-upload.md`                 | AG-405 MediaRecorder capture, upload, and payload   |
+| `design-log/#0033-lecturer-queue-and-grade-endpoints.md`      | AG-406 lecturer pending queue and grade endpoint    |
 
 ## Engineering rules
 
@@ -1661,6 +1805,7 @@ gitGraph
 - [x] AG-403 - Test list endpoint with type filtering
 - [x] AG-404 - Multer audio upload endpoint (MP3/WebM, 10 MB)
 - [x] AG-405 - Speaking capture with MediaRecorder, client checks, and upload
+- [x] AG-406 - Lecturer pending queue and grading endpoints with diagnostic CEFR
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
