@@ -1,8 +1,11 @@
 const { isObjectId } = require('./objectIdValidator');
+const { MAX_FEEDBACK_LENGTH } = require('../models/Submission');
 
 const MAX_MEDIA_URL_LENGTH = 2048;
 const MAX_ESSAY_LENGTH = 20000;
 const MAX_FORM_VALUE_LENGTH = 500;
+const MIN_LECTURER_SCORE = 0;
+const MAX_LECTURER_SCORE = 50;
 
 /**
  * @param {unknown} value
@@ -260,11 +263,97 @@ function validateAnswersForTest(test, answers) {
   return { value, errors };
 }
 
+/**
+ * Structural validation for `PATCH /api/submissions/:id/grade`. Whether each
+ * question belongs to the submission and is manual is checked by the grading
+ * service once the stored submission is loaded.
+ *
+ * @param {unknown} body
+ * @returns {{
+ *   value: {
+ *     grades: Array<{ questionId: string, lecturerScore: number, lecturerFeedback: string | null }>
+ *   },
+ *   errors: string[]
+ * }}
+ */
+function validateGradeBody(body) {
+  if (!isJsonObject(body)) {
+    return {
+      value: { grades: [] },
+      errors: ['request body must be a JSON object'],
+    };
+  }
+
+  const errors = [];
+  const grades = body.grades;
+
+  if (!Array.isArray(grades) || grades.length === 0) {
+    errors.push('grades must be a non-empty array');
+    return { value: { grades: [] }, errors };
+  }
+
+  const value = [];
+
+  grades.forEach((entry, index) => {
+    const prefix = `grades[${index}]`;
+
+    if (!isJsonObject(entry)) {
+      errors.push(`${prefix} must be a JSON object`);
+      return;
+    }
+
+    if (!isObjectId(entry.questionId)) {
+      errors.push(`${prefix}.questionId must be a 24-character hexadecimal id`);
+    }
+
+    const score = entry.lecturerScore;
+
+    if (typeof score !== 'number' || !Number.isFinite(score)) {
+      errors.push(`${prefix}.lecturerScore must be a finite number`);
+    } else if (score < MIN_LECTURER_SCORE || score > MAX_LECTURER_SCORE) {
+      errors.push(
+        `${prefix}.lecturerScore must be between ${MIN_LECTURER_SCORE} and ${MAX_LECTURER_SCORE}`
+      );
+    }
+
+    const feedback = entry.lecturerFeedback;
+    let normalizedFeedback = null;
+
+    if (feedback !== undefined && feedback !== null) {
+      if (typeof feedback !== 'string' || feedback.length > MAX_FEEDBACK_LENGTH) {
+        errors.push(
+          `${prefix}.lecturerFeedback must be a string of at most ${MAX_FEEDBACK_LENGTH} characters`
+        );
+      } else {
+        const trimmed = feedback.trim();
+
+        normalizedFeedback = trimmed.length > 0 ? trimmed : null;
+      }
+    }
+
+    value.push({
+      questionId: entry.questionId,
+      lecturerScore: score,
+      lecturerFeedback: normalizedFeedback,
+    });
+  });
+
+  if (errors.length > 0) {
+    return { value: { grades: [] }, errors };
+  }
+
+  return { value: { grades: value }, errors };
+}
+
 module.exports = {
   MAX_ESSAY_LENGTH,
+  MAX_FEEDBACK_LENGTH,
   MAX_FORM_VALUE_LENGTH,
+  MAX_LECTURER_SCORE,
   MAX_MEDIA_URL_LENGTH,
+  MIN_LECTURER_SCORE,
   validateAnswerForQuestion,
   validateAnswersForTest,
+  validateGradeBody,
   validateSubmissionBody,
 };
