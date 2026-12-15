@@ -9,6 +9,7 @@ const NAV_ITEMS = [
   { id: 'dashboard', to: '/dashboard', label: 'Dashboard' },
   { id: 'placement', to: '/placement', label: 'Diagnostic' },
   { id: 'goals', to: '/goals', label: 'Goal' },
+  { id: 'history', to: '/history', label: 'History' },
 ];
 
 export default function StudentShell({ active, children }) {

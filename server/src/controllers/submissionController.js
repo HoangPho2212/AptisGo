@@ -1,5 +1,6 @@
 const Submission = require('../models/Submission');
 const Test = require('../models/Test');
+const User = require('../models/User');
 const { PUBLIC_AUDIO_PATH } = require('../config/audioUpload');
 const {
   PLACEMENT_AUTO_SKILLS,
@@ -24,6 +25,7 @@ const AUDIO_FILE_REQUIRED = 'audio file is required';
 const ANSWER_KEY_PROJECTION = '+questions.correctAnswer +questions.dropdownSets.correctAnswer';
 const PENDING_STATUS = 'pending_review';
 const PENDING_QUEUE_SORT = Object.freeze({ createdAt: 1, _id: 1 });
+const HISTORY_SORT = Object.freeze({ createdAt: -1, _id: -1 });
 const LECTURER_STUDENT_POPULATE = 'name email';
 const LECTURER_TEST_POPULATE = 'title type questions._id questions.prompt';
 const CEFR_SKILLS = Object.freeze(['reading', 'listening', 'writing', 'speaking']);
@@ -173,6 +175,63 @@ function serializeLecturerSubmission(submission) {
 }
 
 /**
+ * @param {object} detail
+ * @param {Map<string, string | null>} prompts
+ * @returns {object}
+ */
+function serializeStudentHistoryDetail(detail, prompts = new Map()) {
+  const questionId = String(detail.questionId);
+
+  return {
+    questionId,
+    skill: detail.skill,
+    part: detail.part,
+    questionType: detail.questionType,
+    prompt: prompts.get(questionId) ?? null,
+    wordCount: detail.wordCount ?? 0,
+    lecturerScore: detail.lecturerScore ?? null,
+    lecturerFeedback: detail.lecturerFeedback ?? null,
+  };
+}
+
+/**
+ * @param {object} submission
+ * @returns {object}
+ */
+function serializeStudentHistorySubmission(submission) {
+  const details = submission.details ?? [];
+  const test = submission.test && typeof submission.test === 'object' ? submission.test : null;
+  const prompts = new Map(
+    (test?.questions ?? []).map((question) => [String(question._id), question.prompt ?? null])
+  );
+
+  return {
+    id: String(submission._id),
+    status: submission.status,
+    test: {
+      id: referenceId(submission.test),
+      title: test?.title ?? null,
+      type: test?.type ?? null,
+    },
+    autoScore: submission.autoScore ?? 0,
+    manualScore: submission.manualScore ?? null,
+    totalScore: submission.totalScore ?? null,
+    skillScores: {
+      core: submission.skillScores?.core ?? 0,
+      reading: submission.skillScores?.reading ?? 0,
+      listening: submission.skillScores?.listening ?? 0,
+      writing: submission.skillScores?.writing ?? null,
+      speaking: submission.skillScores?.speaking ?? null,
+    },
+    questionCount: details.length,
+    answeredCount: details.filter(isAnswered).length,
+    details: details.map((detail) => serializeStudentHistoryDetail(detail, prompts)),
+    createdAt: new Date(submission.createdAt).toISOString(),
+    updatedAt: new Date(submission.updatedAt ?? submission.createdAt).toISOString(),
+  };
+}
+
+/**
  * POST /api/submissions
  *
  * Marks Core, Reading, and Listening in one test read, persists the attempt,
@@ -249,6 +308,35 @@ function uploadAudio(request, response) {
   }
 
   return response.status(201).json({ mediaUrl: `${PUBLIC_AUDIO_PATH}/${request.file.filename}` });
+}
+
+/**
+ * GET /api/submissions/student/history
+ *
+ * Returns the authenticated student's attempts newest first with per-skill
+ * scores, prompt context, and lecturer feedback. Ownership always comes from
+ * the verified token, never from request input.
+ *
+ * @param {import('express').Request} request
+ * @param {import('express').Response} response
+ * @returns {Promise<void>}
+ */
+async function getStudentHistory(request, response) {
+  const studentId = request.user.id;
+  const [submissions, user] = await Promise.all([
+    Submission.find({ student: studentId })
+      .sort(HISTORY_SORT)
+      .populate('test', LECTURER_TEST_POPULATE)
+      .lean(),
+    User.findById(studentId).select('currentLevel').lean(),
+  ]);
+  const payload = submissions.map(serializeStudentHistorySubmission);
+
+  return response.status(200).json({
+    submissions: payload,
+    count: payload.length,
+    currentLevel: typeof user?.currentLevel === 'string' ? user.currentLevel : null,
+  });
 }
 
 /**
@@ -357,12 +445,16 @@ async function gradeSubmission(request, response) {
 module.exports = {
   ANSWER_KEY_PROJECTION,
   AUDIO_FILE_REQUIRED,
+  HISTORY_SORT,
   PENDING_QUEUE_SORT,
   createSubmission,
+  getStudentHistory,
   gradeSubmission,
   listPendingSubmissions,
   serializeLecturerDetail,
   serializeLecturerSubmission,
+  serializeStudentHistoryDetail,
+  serializeStudentHistorySubmission,
   serializeSubmission,
   uploadAudio,
 };
