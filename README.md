@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 4 - AG-409 admin test authoring complete.**
+> **Status: Sprint 5 - AG-501 AI provider runtime complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -94,7 +94,11 @@ seed:demo` now builds a reproducible demo database from source: three role
 > `PUT /api/tests/:id` (full replacement with optional question-id preservation),
 > and `GET /api/tests/admin/:id` (drafts and answer keys for editing) validate
 > all seven question types, apply defaults, reject missing prompts/answer keys,
-> and serialize answer keys only on the admin routes.
+> and serialize answer keys only on the admin routes. The new env-driven AI
+> provider runtime (`server/src/services/aiProvider.js`) calls any
+> OpenAI-compatible chat endpoint with a 20-second timeout and one retry on
+> 429/5xx, and `GET /api/ai/health` performs a minimal real call and reports
+> `{ enabled, model, reachable }` without exposing secrets.
 
 ---
 
@@ -112,6 +116,7 @@ seed:demo` now builds a reproducible demo database from source: three role
 - [Audio upload API](#audio-upload-api)
 - [Lecturer queue and grade API](#lecturer-queue-and-grade-api)
 - [Student history API](#student-history-api)
+- [AI provider runtime](#ai-provider-runtime)
 - [Diagnostic evaluation](#diagnostic-evaluation)
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
@@ -885,6 +890,71 @@ feedback fields (`questionId`, `skill`, `part`, `questionType`, `prompt`,
 endpoint performs two reads (populated submissions plus the user level) and
 never writes.
 
+## AI provider runtime
+
+`server/src/services/aiProvider.js` is the shared OpenAI-compatible chat client.
+It is disabled by default and is configured only through environment variables
+(see `server/.env.example`):
+
+| Env var       | Rule                                                                            | Default |
+| ------------- | ------------------------------------------------------------------------------- | ------- |
+| `AI_ENABLED`  | `true` or `1` (case-insensitive) enables; anything else disables                | `false` |
+| `AI_BASE_URL` | trimmed `http(s)` base URL, required when enabled                               | empty   |
+| `AI_API_KEY`  | trimmed optional key, sent as `Authorization: Bearer <key>` only when non-empty | empty   |
+| `AI_MODEL`    | trimmed model id, required when enabled                                         | empty   |
+
+Swap providers with env changes only; no code branch is provider-specific:
+
+| Provider                 | `AI_BASE_URL`                                             | `AI_API_KEY`                 | `AI_MODEL` example        |
+| ------------------------ | --------------------------------------------------------- | ---------------------------- | ------------------------- |
+| Gemini OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | Gemini API key               | `gemini-2.0-flash`        |
+| Groq                     | `https://api.groq.com/openai/v1`                          | Groq key                     | `llama-3.3-70b-versatile` |
+| OpenRouter               | `https://openrouter.ai/api/v1`                            | OpenRouter key               | `openai/gpt-4o-mini`      |
+| Ollama (local)           | `http://localhost:11434/v1`                               | leave empty (header omitted) | `llama3.1`                |
+
+`chatCompletion(messages, options)` validates that `messages` is a non-empty
+array of `{ role: 'system'|'user'|'assistant', content: non-empty string }`, then
+POSTs to `<AI_BASE_URL>/chat/completions` (or uses the URL as-is when it already
+ends in `/chat/completions`) with:
+
+```json
+{
+  "model": "<AI_MODEL>",
+  "messages": [{ "role": "user", "content": "Say OK." }]
+}
+```
+
+Optional `max_tokens` and `temperature` are included only when passed as
+options. Success returns the assistant `choices[0].message.content` string
+(string content parts are joined). Every attempt has a 20,000 ms timeout
+(`AI_TIMEOUT_MS`) enforced with `AbortController`. One immediate retry is
+performed only for HTTP `429` or `5xx`; other `4xx`, auth failures, network
+errors, timeouts, and invalid responses are not retried.
+
+Failures throw `AiProviderError` with safe readable messages and `code`,
+`status`, `retryable`, and `attempts` metadata: `AI provider is disabled.`,
+missing/invalid `AI_BASE_URL`/`AI_MODEL` configuration, `AI provider request
+timed out after 20000 ms.`, `AI provider request failed: <reason>`, credential
+rejection (`401/403`), rate limiting (`429`), unavailability (`5xx`), request
+rejection (`4xx` with a safe truncated provider detail), and invalid response
+errors. `AI_API_KEY` is never included in errors or logs.
+
+`GET /api/ai/health` is public (like `/api/health`) and always returns HTTP
+`200` with exactly `{ enabled, model, reachable }`:
+
+```json
+{ "enabled": true, "model": "gemini-2.0-flash", "reachable": true }
+```
+
+- Disabled: `{ "enabled": false, "model": "<configured model or null>", "reachable": false }`
+  with no provider request.
+- Enabled: performs one minimal real call (`Reply with OK.`) through the same
+  retry/timeout client; success sets `reachable: true`, any configuration or
+  provider failure sets `reachable: false` without leaking error details.
+
+The server boots normally with all AI variables unset/false. No external SDK is
+required; the runtime uses Node's global `fetch`.
+
 ## Diagnostic evaluation
 
 `server/src/services/diagnosticEvaluationService.js` maps validated raw scores
@@ -1430,11 +1500,12 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── vite.config.js               # React + Tailwind plugins, /api + /uploads proxies
 │   └── package.json
 ├── server/                          # Express API (CommonJS)
-│   ├── src/app.js                   # Exported app: health, uploads, auth, goals, plans, submissions, tests
+│   ├── src/app.js                   # Exported app: health, AI health, uploads, auth, goals, plans, submissions, tests
 │   ├── src/server.js                # Validate config, connect DB, listen
 │   ├── src/config/audioUpload.js    # Multer storage, MIME allowlist, 10 MB cap, UUID names
 │   ├── src/config/auth.js           # JWT secret/issuer/audience Contract
 │   ├── src/config/database.js       # Atlas URI + pool Contract
+│   ├── src/controllers/aiController.js    # GET /api/ai/health
 │   ├── src/controllers/authController.js  # register, login
 │   ├── src/controllers/goalController.js  # goal upsert + roadmap generation
 │   ├── src/controllers/studyPlanController.js # task completion + progress
@@ -1449,6 +1520,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/models/Submission.js     # Attempt details, hybrid scores, and status
 │   ├── src/models/Test.js           # Test schema embedding questions
 │   ├── src/models/User.js           # User schema, indexes, password hooks
+│   ├── src/routes/aiRoutes.js       # /api/ai health router
 │   ├── src/routes/authRoutes.js     # /api/auth router
 │   ├── src/routes/goalRoutes.js     # /api/goals router
 │   ├── src/routes/studyPlanRoutes.js # /api/study-plans router
@@ -1456,6 +1528,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/routes/testRoutes.js     # /api/tests read, placement, admin create/read/update
 │   ├── src/seeds/demoData.js        # demo accounts, question bank, deterministic ids
 │   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
+│   ├── src/services/aiProvider.js   # OpenAI-compatible chat client, retry, timeout, health
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
 │   ├── src/services/diagnosticEvaluationService.js # CEFR mapping + user level (full + placement)
 │   ├── src/services/gradingService.js # per-question lecturer grades → skill/manual/total scores
@@ -1512,7 +1585,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0033-lecturer-queue-and-grade-endpoints.md
 │   ├── #0034-lecturer-review-workspace.md
 │   ├── #0035-student-results-skill-history.md
-│   └── #0036-admin-test-bank-authoring.md
+│   ├── #0036-admin-test-bank-authoring.md
+│   └── #0037-ai-provider-runtime.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1521,6 +1595,9 @@ Unknown 5xx details are logged server-side and never returned to the client.
 ├── prototype/
 │   └── prototype.html               # Interactive clickable prototype
 ├── tests/
+│   ├── ai-provider.test.js          # env config, request/retry/timeout/errors, health
+│   ├── ai-provider.integration.test.js # local OpenAI-compatible stub round-trip
+│   ├── ai-routes.test.js            # GET /api/ai/health disabled/enabled/unreachable
 │   ├── aptis-contract.test.js       # Aptis domain Contract suite
 │   ├── audio-upload-config.test.js  # 10 MB cap, MIME allowlist, UUID filenames
 │   ├── audio-upload-routes.test.js  # multipart guard, size/MIME boundary, static serving
@@ -1703,6 +1780,11 @@ AUDIO_UPLOAD_DIR=E:\aptis-go-uploads\audio
 The directory is created on the first upload, is gitignored, and is served at
 `/uploads/audio/...`. The API does not need it to exist at boot.
 
+The optional AI provider runtime is disabled by default. Set `AI_ENABLED=true`
+plus `AI_BASE_URL`, `AI_MODEL`, and (for cloud providers) `AI_API_KEY` in
+`server/.env`; see [AI provider runtime](#ai-provider-runtime) for provider
+values and the `GET /api/ai/health` probe.
+
 ### Seed the demo database
 
 The repository ships an idempotent seed for the accounts and papers used in the
@@ -1870,6 +1952,9 @@ built with Vite for production.
 | Contract                      | `node --test "tests/*.test.js"`                                                         | Core scaling, full and partial CEFR profiles, borderline elevation, question validation, word limits, timers, plays       |
 | Scaffold                      | `node --test "tests/*.test.js"`                                                         | Client/server paths, manifest scripts and engines, flat ESLint configs, Prettier Contract                                 |
 | Server health                 | `node --test "tests/*.test.js"`                                                         | `GET /api/health` response Contract, 404 Contract, hidden Express fingerprint                                             |
+| AI provider runtime           | `node --test "tests/*.test.js"`                                                         | Env config, URL/headers/body, content parsing, retry matrix, 20 s timeout abort, readable errors, health output           |
+| AI provider integration       | `node --test "tests/ai-provider.integration.test.js"`                                   | Real `fetch` against a local OpenAI-compatible stub: success, 500→200 retry, health, timeout abort, no-key Ollama         |
+| AI health route               | `node --test "tests/*.test.js"`                                                         | `GET /api/ai/health` public disabled/enabled/reachable/unreachable, minimal real call, env-driven, no secret leak         |
 | Database                      | `node --test "tests/*.test.js"`                                                         | Pool defaults and bounds, URI scheme rejection, safe disconnect                                                           |
 | User schema                   | `node --test "tests/*.test.js"`                                                         | Required fields, email normalization, enums, indexes, password hashing, JSON redaction                                    |
 | Test schema                   | `node --test "tests/*.test.js"`                                                         | Embedded question arrays, enums, defaults, nested answer hiding, `type` + placement indexes                               |
@@ -2049,6 +2134,7 @@ gitGraph
 | `design-log/#0034-lecturer-review-workspace.md`               | AG-407 lecturer review workspace at `/lecturer`             |
 | `design-log/#0035-student-results-skill-history.md`           | AG-408 student results, history API, and skill trend screen |
 | `design-log/#0036-admin-test-bank-authoring.md`               | AG-409 admin test create/edit and admin authoring read      |
+| `design-log/#0037-ai-provider-runtime.md`                     | AG-501 env-driven OpenAI-compatible provider and health     |
 
 ## Engineering rules
 
@@ -2099,6 +2185,7 @@ gitGraph
 - [x] AG-407 - Lecturer review workspace at `/lecturer` with queue and grading
 - [x] AG-408 - Student results and skill history screen with history API
 - [x] AG-409 - Admin test bank create/edit endpoints with authoring validation
+- [x] AG-501 - Real AI provider runtime with env config, retry, timeout, and health
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
