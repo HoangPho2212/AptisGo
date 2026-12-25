@@ -47,6 +47,25 @@ const questionSubDocSchema = new mongoose.Schema(
       required: [true, 'prompt is required'],
       trim: true,
     },
+    explanation: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    aiGenerated: {
+      type: Boolean,
+      default: false,
+    },
+    model: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    promptVersion: {
+      type: String,
+      default: null,
+      trim: true,
+    },
     contextPassage: {
       type: String,
       default: null,
