@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 5 - AG-503 Socratic tutor chat API complete.**
+> **Status: Sprint 5 - AG-504 tutor chat wired into the exam screen complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -106,7 +106,9 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 > `POST /api/ai/tutor/chat` endpoint sends public question context to the model,
 > loads the answer key only after generation to block leaked replies (one strict
 > retry, then explanation fallback), and persists every request turn plus the
-> final assistant reply.
+> final assistant reply. The exam screen now has an `Ask AI tutor` button on each
+> question that opens an accessible chat drawer, sends real multi-turn
+> conversations, and renders AI, fallback, pending, and error states.
 
 ---
 
@@ -131,6 +133,7 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
 - [Student screens](#student-screens)
+- [Tutor chat on the exam screen](#tutor-chat-on-the-exam-screen)
 - [Results and skill history screen](#results-and-skill-history-screen)
 - [Lecturer review workspace](#lecturer-review-workspace)
 - [Tech stack](#tech-stack)
@@ -1428,6 +1431,61 @@ Automatic submission at zero bypasses the dialog so a timed attempt is never
 left ungraded. Every submit also flushes the buffer first, so the stored draft
 matches the request body.
 
+## Tutor chat on the exam screen
+
+Every `ExamQuestionCard` on `/tests/:id` renders an `Ask AI tutor` button
+(disabled whenever the card is disabled). Clicking it opens
+`TutorChatDrawer` over the exam for that question; closing/Escape/backdrop
+returns focus to the opener, opening focuses the message input, Tab is trapped
+inside the dialog, and the dialog is labelled `Ask AI tutor` with
+`Question N · <prompt>` context.
+
+`client/src/tutor/tutorChatViewState.js` owns an explicit per-question
+`TutorChatViewState`:
+
+```js
+{
+  openQuestionId: string | null,
+  conversations: {
+    [questionId]: {
+      messages: [{ role, content, source?, blocked? }],
+      draft: string,
+      status: 'idle' | 'sending' | 'error',
+      error: { message, details[] } | null
+    }
+  }
+}
+```
+
+- Drafts are trimmed and validated against the server-pinned caps
+  (`MAX_TUTOR_MESSAGE_CHARS = 1000`, `MAX_TUTOR_MESSAGES = 10`); the textarea has
+  `maxLength=1000`, Send is disabled while blank/over-limit/sending, and the
+  button shows `Sending…` with `Tutor is thinking…` announced while pending.
+- Sending appends the optimistic user message and clears the draft. Follow-up
+  requests call `POST /api/ai/tutor/chat` with `{ questionId, messages }` where
+  `messages` carries the conversation history mapped to `{ role, content }`
+  only (no client-only `source`/`blocked`) and sliced to the last 10 messages;
+  the Axios client attaches the student JWT.
+- Normal AI replies render an `AI tutor` bubble. `source: 'fallback'` replies
+  render a `Fallback hint` bubble plus a notice: blocked results say
+  `The AI reply was blocked by the answer guard. Showing the saved explanation
+instead.`, unavailable results say
+  `The AI tutor is unavailable right now. Showing the saved explanation
+instead.`
+- HTTP/network errors keep the conversation (including the unanswered user
+  turn), show a `role="alert"` with the API message/details, and offer
+  `Try again`; retrying resends the last conversation window without duplicating
+  the user turn. Malformed 200 responses become
+  `The tutor response was incomplete.` and keep the user turn for retry.
+- Conversations are kept per question for the page lifetime, so reopening a
+  question restores its chat and different questions stay isolated. Chat is not
+  stored in `sessionStorage`; submitting/leaving the ready exam closes the drawer
+  and a new attempt resets tutor state. Exam answers, timer, autosave,
+  speaking recorder, listening player, and submission payload are unchanged.
+- `tests/tutor-chat-view-state.test.jsx` and `tests/tutor-chat-screen.test.jsx`
+  cover caps, request windowing, transitions, keyboard/focus, pending/error/
+  fallback states, follow-up payloads, and per-question history.
+
 ## Results and skill history screen
 
 `/history` is student-only and loads `GET /api/submissions/student/history` into
@@ -1582,7 +1640,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/dashboard/TaskChecklist.jsx        # Accessible checkboxes with pending lock
 │   ├── src/dashboard/api.js                   # GET /today and PATCH task wrappers
 │   ├── src/dashboard/dashboardViewState.js    # explicit DashboardViewState
-│   ├── src/exam/ExamQuestionCard.jsx          # every question type, answer capture
+│   ├── src/exam/ExamQuestionCard.jsx          # every question type, answer capture, Ask AI tutor
 │   ├── src/exam/ListeningAudioPlayer.jsx      # custom transport with the two-play limit
 │   ├── src/exam/MockExamPage.jsx              # /tests/:id timer, auto-submit, result
 │   ├── src/exam/SpeakingRecorder.jsx          # MediaRecorder capture, 10 MB check, upload/retry
@@ -1593,6 +1651,9 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/exam/examViewState.js              # explicit ExamViewState, timer, payload, URL guard
 │   ├── src/exam/speakingRecorder.js           # timer/MIME/size/filename rules pinned to JayContract
 │   ├── src/exam/QuestionPalette.jsx           # answered/unanswered/flagged palette and jump
+│   ├── src/tutor/TutorChatDrawer.jsx          # accessible chat drawer: history, input, states
+│   ├── src/tutor/api.js                       # POST /api/ai/tutor/chat wrapper
+│   ├── src/tutor/tutorChatViewState.js        # explicit per-question TutorChatViewState and request builder
 │   ├── src/lecturer/LecturerReviewPage.jsx # /lecturer queue, readers, grade form
 │   ├── src/lecturer/api.js          # pending queue fetch and PATCH /:id/grade
 │   ├── src/lecturer/lecturerViewState.js # explicit LecturerViewState and grade validation
@@ -1706,7 +1767,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0036-admin-test-bank-authoring.md
 │   ├── #0037-ai-provider-runtime.md
 │   ├── #0038-ai-tutor-schema-and-question-provenance.md
-│   └── #0039-socratic-tutor-chat-api.md
+│   ├── #0039-socratic-tutor-chat-api.md
+│   └── #0040-tutor-chat-exam-screen.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1801,6 +1863,8 @@ Frontend test files:
 - `tests/exam-audio-player.test.jsx` — two-play limit, resume, failures, restored counts, Contract parity
 - `tests/exam-speaking-recorder.test.jsx` — capture, prep/record timers, TC06 block, upload/retry, busy guard, payload
 - `tests/exam-view-state.test.jsx` — `ExamViewState`, timer, payload, shuffle, flags, play counts, audio URLs, storage
+- `tests/tutor-chat-screen.test.jsx` — Ask AI tutor buttons, drawer focus/Escape, pending, follow-ups, fallback/error/retry, per-question history
+- `tests/tutor-chat-view-state.test.jsx` — `TutorChatViewState`, server-pinned caps, request windowing, reply/fallback/error/retry transitions
 - `tests/speaking-recorder-utils.test.jsx` — timer/MIME/size/filename/path rules pinned to the server Contract
 - `tests/goal-cadence.test.jsx` — deadline parsing, remaining days, and task caps
 - `tests/goal-screen.test.jsx` — B1/B2 form, validation, request body, roadmap summary
@@ -2154,6 +2218,8 @@ built with Vite for production.
 | History screen                | `npm run test:ui`                                                                       | Loading/empty/error/retry/refresh, skill cards/bars/trends, attempts/scores/feedback, pending wording, student guard      |
 | Exam ViewState                | `npm run test:ui`                                                                       | Payload validation, deadline math, countdown, shuffle, flags, palette, plays, audio URLs, payload/storage                 |
 | Exam screen                   | `npm run test:ui`                                                                       | Load + countdown, palette totals, flag toggles, jump/focus, exact POST body, auto-submit once, restore                    |
+| Tutor ViewState               | `npm run test:ui`                                                                       | Server-pinned caps, per-question state, request windowing, send/reply/fallback/error/retry, send-disabled rules           |
+| Tutor chat screen             | `npm run test:ui`                                                                       | Ask AI tutor per card, drawer focus/Escape/return focus, pending, history/follow-ups, fallback notices, error retry       |
 | Speaking recorder screen      | `npm run test:ui`                                                                       | Prep/record timers, auto-stop, multipart upload, TC06 block, retry/re-record, permission, busy guard, restored URL        |
 | Listening player              | `npm run test:ui`                                                                       | Two-play cap, pause/resume, post-end replay, disabled control, blocked autoplay, restored counts, JayContract parity      |
 | Exam save buffer              | `npm run test:ui`                                                                       | Debounce collapse, newest-state write, flush without double write, dispose, snapshot subscriptions, factory guards        |
@@ -2271,6 +2337,7 @@ gitGraph
 | `design-log/#0037-ai-provider-runtime.md`                     | AG-501 env-driven OpenAI-compatible provider and health     |
 | `design-log/#0038-ai-tutor-schema-and-question-provenance.md` | AG-502 question hint/provenance and AiTutorTurn schema      |
 | `design-log/#0039-socratic-tutor-chat-api.md`                 | AG-503 Socratic tutor chat API, leak guard, persistence     |
+| `design-log/#0040-tutor-chat-exam-screen.md`                  | AG-504 tutor chat drawer wired into `/tests/:id`            |
 
 ## Engineering rules
 
@@ -2324,6 +2391,7 @@ gitGraph
 - [x] AG-501 - Real AI provider runtime with env config, retry, timeout, and health
 - [x] AG-502 - Question hint/provenance schema and AiTutorTurn transcript collection
 - [x] AG-503 - Socratic tutor chat API with answer-leak guard and transcript persistence
+- [x] AG-504 - Tutor chat drawer wired into the student exam question screen
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline

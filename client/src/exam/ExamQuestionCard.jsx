@@ -237,6 +237,7 @@ export default function ExamQuestionCard({
   onPlayStarted,
   onAudioUploaded,
   onAudioBusyChange,
+  onOpenTutor,
 }) {
   if (!question) {
     return null;
@@ -340,6 +341,17 @@ export default function ExamQuestionCard({
           onBusyChange={onAudioBusyChange}
         />
       ) : null}
+
+      <div className="mt-5 flex justify-end">
+        <button
+          type="button"
+          onClick={() => onOpenTutor?.(question.id)}
+          disabled={disabled}
+          className="rounded-xl border border-teal-400/25 bg-teal-400/10 px-4 py-2 text-sm font-semibold text-teal-100 transition hover:border-teal-300/50 hover:bg-teal-400/20 focus-visible:ring-2 focus-visible:ring-teal-300/60 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Ask AI tutor
+        </button>
+      </div>
     </section>
   );
 }
