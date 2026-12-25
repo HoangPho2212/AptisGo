@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 5 - AG-501 AI provider runtime complete.**
+> **Status: Sprint 5 - AG-502 AI tutor schema complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -98,7 +98,11 @@ seed:demo` now builds a reproducible demo database from source: three role
 > provider runtime (`server/src/services/aiProvider.js`) calls any
 > OpenAI-compatible chat endpoint with a 20-second timeout and one retry on
 > 429/5xx, and `GET /api/ai/health` performs a minimal real call and reports
-> `{ enabled, model, reachable }` without exposing secrets.
+> `{ enabled, model, reachable }` without exposing secrets. Embedded questions
+> now store an admin-authored fallback `explanation` plus AI provenance
+> (`aiGenerated`, `model`, `promptVersion`), and the new `AiTutorTurn` collection
+> records every `{ student, question, role, content, model, latencyMs, blocked,
+createdAt }` tutor turn with transcript indexes.
 
 ---
 
@@ -117,6 +121,7 @@ seed:demo` now builds a reproducible demo database from source: three role
 - [Lecturer queue and grade API](#lecturer-queue-and-grade-api)
 - [Student history API](#student-history-api)
 - [AI provider runtime](#ai-provider-runtime)
+- [Question hints and AI tutor transcript schema](#question-hints-and-ai-tutor-transcript-schema)
 - [Diagnostic evaluation](#diagnostic-evaluation)
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
@@ -955,6 +960,40 @@ errors. `AI_API_KEY` is never included in errors or logs.
 The server boots normally with all AI variables unset/false. No external SDK is
 required; the runtime uses Node's global `fetch`.
 
+## Question hints and AI tutor transcript schema
+
+`server/src/models/Question.js` (the embedded `Test.questions` sub-document) now
+carries four additional fields:
+
+| Field           | Type    | Default | Purpose                                             |
+| --------------- | ------- | ------- | --------------------------------------------------- |
+| `explanation`   | String  | `null`  | trimmed admin-authored fallback hint/explanation    |
+| `aiGenerated`   | Boolean | `false` | whether AI generated the question                   |
+| `model`         | String  | `null`  | trimmed model identifier used for generation        |
+| `promptVersion` | String  | `null`  | trimmed prompt template version used for generation |
+
+These fields are visible on normal reads (only the answer paths remain
+`select: false`). Existing questions/seeds/authoring payloads remain valid with
+the defaults; API authoring and tutor endpoints are wired in later tickets.
+
+`server/src/models/AiTutorTurn.js` records every tutor turn:
+
+| Field       | Type                   | Rules                                                                  |
+| ----------- | ---------------------- | ---------------------------------------------------------------------- |
+| `student`   | ObjectId (`ref: User`) | required                                                               |
+| `question`  | ObjectId               | required embedded question `_id`                                       |
+| `role`      | String                 | required enum `user` / `assistant` (exported as `AI_TUTOR_TURN_ROLES`) |
+| `content`   | String                 | required, trimmed, non-empty                                           |
+| `model`     | String                 | nullable, trimmed                                                      |
+| `latencyMs` | Number                 | default `0`, minimum `0`                                               |
+| `blocked`   | Boolean                | default `false`                                                        |
+| `createdAt` | Date                   | automatic; turns are immutable so there is no `updatedAt`              |
+
+Indexes: `{ student: 1, question: 1, createdAt: 1 }` for chronological
+per-question transcripts and `{ student: 1, createdAt: -1 }` for recent turns
+across questions. `question` stores the embedded question `_id` without a
+`ref` because questions live inside `Test`, not a separate collection.
+
 ## Diagnostic evaluation
 
 `server/src/services/diagnosticEvaluationService.js` maps validated raw scores
@@ -1514,8 +1553,9 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/middleware/authMiddleware.js   # verifyToken, authorizeRoles
 │   ├── src/middleware/errorHandler.js     # 404 + centralized error mapping (incl. multer)
 │   ├── src/middleware/mongoSanitize.js    # Express 5 adapter for sanitization
+│   ├── src/models/AiTutorTurn.js    # Tutor transcript turns (user/assistant, model, latency, blocked)
 │   ├── src/models/Goal.js           # Target certificate and deadline
-│   ├── src/models/Question.js       # Embedded question schema and enums
+│   ├── src/models/Question.js       # Embedded question schema, hint/provenance fields, enums
 │   ├── src/models/StudyPlan.js      # Daily plan with embedded tasks
 │   ├── src/models/Submission.js     # Attempt details, hybrid scores, and status
 │   ├── src/models/Test.js           # Test schema embedding questions
@@ -1586,7 +1626,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0034-lecturer-review-workspace.md
 │   ├── #0035-student-results-skill-history.md
 │   ├── #0036-admin-test-bank-authoring.md
-│   └── #0037-ai-provider-runtime.md
+│   ├── #0037-ai-provider-runtime.md
+│   └── #0038-ai-tutor-schema-and-question-provenance.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1596,6 +1637,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   └── prototype.html               # Interactive clickable prototype
 ├── tests/
 │   ├── ai-provider.test.js          # env config, request/retry/timeout/errors, health
+│   ├── ai-tutor-turn-model.test.js  # AiTutorTurn fields, roles, bounds, indexes
+│   ├── ai-tutor-turn.integration.test.js # opt-in provenance + ordered transcript persistence
 │   ├── ai-provider.integration.test.js # local OpenAI-compatible stub round-trip
 │   ├── ai-routes.test.js            # GET /api/ai/health disabled/enabled/unreachable
 │   ├── aptis-contract.test.js       # Aptis domain Contract suite
@@ -1624,6 +1667,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── placement-controller.test.js # placement 404 without a published diagnostic
 │   ├── placement-routes.test.js     # student-only guard and placement index
 │   ├── placement.integration.test.js # opt-in one-query <500 ms placement check
+│   ├── question-provenance-model.test.js # question explanation/model/promptVersion defaults
 │   ├── roadmap-generator.test.js    # deadline math and task rotation
 │   ├── scaffold.test.js             # AG-101 structure + manifest Contract
 │   ├── seed-demo-data.test.js       # demo data shapes, ids, CLI parsing, host guard
@@ -1955,6 +1999,9 @@ built with Vite for production.
 | AI provider runtime           | `node --test "tests/*.test.js"`                                                         | Env config, URL/headers/body, content parsing, retry matrix, 20 s timeout abort, readable errors, health output           |
 | AI provider integration       | `node --test "tests/ai-provider.integration.test.js"`                                   | Real `fetch` against a local OpenAI-compatible stub: success, 500→200 retry, health, timeout abort, no-key Ollama         |
 | AI health route               | `node --test "tests/*.test.js"`                                                         | `GET /api/ai/health` public disabled/enabled/reachable/unreachable, minimal real call, env-driven, no secret leak         |
+| Question provenance schema    | `node --test "tests/*.test.js"`                                                         | Hint `explanation`, `aiGenerated`, `model`, `promptVersion` defaults/trimming/visibility, backward compatibility          |
+| AiTutorTurn schema            | `node --test "tests/*.test.js"`                                                         | Required refs/role/content, defaults, latency bounds, blocked cast, createdAt-only, indexes, exported roles               |
+| AiTutorTurn integration       | `node --test "tests/*.test.js"`                                                         | Opt-in Test provenance persistence, ordered transcript turns, answer hiding, index creation, cleanup                      |
 | Database                      | `node --test "tests/*.test.js"`                                                         | Pool defaults and bounds, URI scheme rejection, safe disconnect                                                           |
 | User schema                   | `node --test "tests/*.test.js"`                                                         | Required fields, email normalization, enums, indexes, password hashing, JSON redaction                                    |
 | Test schema                   | `node --test "tests/*.test.js"`                                                         | Embedded question arrays, enums, defaults, nested answer hiding, `type` + placement indexes                               |
@@ -2135,6 +2182,7 @@ gitGraph
 | `design-log/#0035-student-results-skill-history.md`           | AG-408 student results, history API, and skill trend screen |
 | `design-log/#0036-admin-test-bank-authoring.md`               | AG-409 admin test create/edit and admin authoring read      |
 | `design-log/#0037-ai-provider-runtime.md`                     | AG-501 env-driven OpenAI-compatible provider and health     |
+| `design-log/#0038-ai-tutor-schema-and-question-provenance.md` | AG-502 question hint/provenance and AiTutorTurn schema      |
 
 ## Engineering rules
 
@@ -2186,6 +2234,7 @@ gitGraph
 - [x] AG-408 - Student results and skill history screen with history API
 - [x] AG-409 - Admin test bank create/edit endpoints with authoring validation
 - [x] AG-501 - Real AI provider runtime with env config, retry, timeout, and health
+- [x] AG-502 - Question hint/provenance schema and AiTutorTurn transcript collection
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
