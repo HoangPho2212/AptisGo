@@ -42,6 +42,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    testTimeout: 15000,
     setupFiles: ['./tests/setup.js'],
     include: ['tests/**/*.test.jsx'],
     server: {

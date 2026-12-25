@@ -7,6 +7,23 @@ import ExamQuestionCard from './ExamQuestionCard.jsx';
 import QuestionPalette from './QuestionPalette.jsx';
 import SubmitExamDialog from './SubmitExamDialog.jsx';
 import { fetchExamTest, submitAttempt } from './api.js';
+import { askTutor } from '../tutor/api.js';
+import TutorChatDrawer from '../tutor/TutorChatDrawer.jsx';
+import {
+  TUTOR_CHAT_STATUS,
+  buildTutorRequestMessages,
+  closeTutorChat,
+  conversationFor,
+  createTutorChatViewState,
+  isTutorSendDisabled,
+  openTutorChat,
+  validateTutorMessage,
+  withTutorDraft,
+  withTutorError,
+  withTutorReply,
+  withTutorRetrySending,
+  withTutorSending,
+} from '../tutor/tutorChatViewState.js';
 import { createExamSaveBuffer } from './examSaveBuffer.js';
 import {
   EXAM_SAVABLE_STATUSES,
@@ -254,6 +271,7 @@ export default function MockExamPage() {
   const [activeQuestionId, setActiveQuestionId] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [audioBusyIds, setAudioBusyIds] = useState(() => new Set());
+  const [tutorViewState, setTutorViewState] = useState(createTutorChatViewState);
   const inFlight = useRef(false);
   const autoSubmitFired = useRef(false);
   const skipNextSave = useRef(false);
@@ -290,6 +308,7 @@ export default function MockExamPage() {
 
     autoSubmitFired.current = false;
     setActiveQuestionId(null);
+    setTutorViewState(createTutorChatViewState());
     setViewState(createExamViewState());
 
     fetchExamTest(id)
@@ -365,6 +384,7 @@ export default function MockExamPage() {
   useEffect(() => {
     if (viewState.status !== EXAM_STATUS.READY) {
       setConfirmOpen(false);
+      setTutorViewState((current) => closeTutorChat(current));
     }
   }, [viewState.status]);
 
@@ -439,6 +459,17 @@ export default function MockExamPage() {
   const flagged = countFlaggedQuestions(viewState);
   const isReady = viewState.status === EXAM_STATUS.READY;
   const audioBusy = audioBusyIds.size > 0;
+  const openTutorQuestionIndex =
+    tutorViewState.openQuestionId && test
+      ? (test.questions ?? []).findIndex(
+          (question) => question.id === tutorViewState.openQuestionId
+        )
+      : -1;
+  const openTutorQuestion =
+    openTutorQuestionIndex >= 0 ? (test.questions ?? [])[openTutorQuestionIndex] : null;
+  const openTutorConversation = openTutorQuestion
+    ? conversationFor(tutorViewState, openTutorQuestion.id)
+    : null;
   const saveLabel =
     saveSnapshot.status === 'pending'
       ? 'Saving…'
@@ -450,6 +481,7 @@ export default function MockExamPage() {
     setConfirmOpen(false);
     setRecovered(null);
     setAudioBusyIds(new Set());
+    setTutorViewState(createTutorChatViewState());
     setViewState(createExamViewState());
     setReloadKey((count) => count + 1);
   }
@@ -462,8 +494,95 @@ export default function MockExamPage() {
     setRecovered(null);
     setActiveQuestionId(null);
     setAudioBusyIds(new Set());
+    setTutorViewState(createTutorChatViewState());
     setNow(new Date());
     setViewState(withExamTest(createExamViewState(), test));
+  }
+
+  function handleTutorOpen(questionId) {
+    if (!isReady) {
+      return;
+    }
+
+    setTutorViewState((current) => openTutorChat(current, questionId));
+  }
+
+  function handleTutorClose() {
+    setTutorViewState((current) => closeTutorChat(current));
+  }
+
+  function handleTutorDraftChange(value) {
+    setTutorViewState((current) =>
+      current.openQuestionId ? withTutorDraft(current, current.openQuestionId, value) : current
+    );
+  }
+
+  async function requestTutorReply(questionId, requestMessages) {
+    try {
+      const result = await askTutor(questionId, requestMessages);
+
+      setTutorViewState((current) => withTutorReply(current, questionId, result));
+    } catch (error) {
+      setTutorViewState((current) =>
+        withTutorError(current, questionId, {
+          message: error?.message,
+          details: error?.details ?? [],
+        })
+      );
+    }
+  }
+
+  async function handleTutorSend(content) {
+    const questionId = tutorViewState.openQuestionId;
+
+    if (!questionId) {
+      return;
+    }
+
+    const conversation = conversationFor(tutorViewState, questionId);
+
+    if (!conversation || conversation.status === TUTOR_CHAT_STATUS.SENDING) {
+      return;
+    }
+
+    const validation = validateTutorMessage(content);
+
+    if (!validation.value) {
+      return;
+    }
+
+    const requestMessages = buildTutorRequestMessages(conversation, validation.value);
+
+    setTutorViewState((current) => withTutorSending(current, questionId, validation.value));
+    await requestTutorReply(questionId, requestMessages);
+  }
+
+  async function handleTutorRetry() {
+    const questionId = tutorViewState.openQuestionId;
+
+    if (!questionId) {
+      return;
+    }
+
+    const conversation = conversationFor(tutorViewState, questionId);
+    const lastMessage = conversation?.messages?.[conversation.messages.length - 1];
+
+    if (
+      !conversation ||
+      conversation.status !== TUTOR_CHAT_STATUS.ERROR ||
+      lastMessage?.role !== 'user'
+    ) {
+      return;
+    }
+
+    const requestMessages = buildTutorRequestMessages(conversation, null);
+
+    if (requestMessages.length === 0) {
+      return;
+    }
+
+    setTutorViewState((current) => withTutorRetrySending(current, questionId));
+    await requestTutorReply(questionId, requestMessages);
   }
 
   function handleConfirmSubmit() {
@@ -617,6 +736,7 @@ export default function MockExamPage() {
                       onEssayChange={(value) =>
                         setViewState((current) => withEssayText(current, question.id, value))
                       }
+                      onOpenTutor={handleTutorOpen}
                     />
                   ))}
                 </div>
@@ -677,6 +797,19 @@ export default function MockExamPage() {
           onCancel={() => setConfirmOpen(false)}
           onConfirm={handleConfirmSubmit}
         />
+
+        {isReady && openTutorQuestion && openTutorConversation ? (
+          <TutorChatDrawer
+            question={openTutorQuestion}
+            questionNumber={openTutorQuestionIndex + 1}
+            conversation={openTutorConversation}
+            sendDisabled={isTutorSendDisabled(tutorViewState, openTutorQuestion.id)}
+            onDraftChange={handleTutorDraftChange}
+            onSend={handleTutorSend}
+            onRetry={handleTutorRetry}
+            onClose={handleTutorClose}
+          />
+        ) : null}
       </div>
     </StudentShell>
   );
