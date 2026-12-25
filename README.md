@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 5 - AG-502 AI tutor schema complete.**
+> **Status: Sprint 5 - AG-503 Socratic tutor chat API complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -102,7 +102,11 @@ seed:demo` now builds a reproducible demo database from source: three role
 > now store an admin-authored fallback `explanation` plus AI provenance
 > (`aiGenerated`, `model`, `promptVersion`), and the new `AiTutorTurn` collection
 > records every `{ student, question, role, content, model, latencyMs, blocked,
-createdAt }` tutor turn with transcript indexes.
+createdAt }` tutor turn with transcript indexes. The new student-only
+> `POST /api/ai/tutor/chat` endpoint sends public question context to the model,
+> loads the answer key only after generation to block leaked replies (one strict
+> retry, then explanation fallback), and persists every request turn plus the
+> final assistant reply.
 
 ---
 
@@ -122,6 +126,7 @@ createdAt }` tutor turn with transcript indexes.
 - [Student history API](#student-history-api)
 - [AI provider runtime](#ai-provider-runtime)
 - [Question hints and AI tutor transcript schema](#question-hints-and-ai-tutor-transcript-schema)
+- [Socratic tutor chat API](#socratic-tutor-chat-api)
 - [Diagnostic evaluation](#diagnostic-evaluation)
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
@@ -994,6 +999,76 @@ per-question transcripts and `{ student: 1, createdAt: -1 }` for recent turns
 across questions. `question` stores the embedded question `_id` without a
 `ref` because questions live inside `Test`, not a separate collection.
 
+## Socratic tutor chat API
+
+`POST /api/ai/tutor/chat` is student-only (`verifyToken` +
+`authorizeRoles('student')`; missing token `401`, lecturer/admin `403`).
+
+```http
+POST /api/ai/tutor/chat
+Authorization: Bearer <student JWT>
+Content-Type: application/json
+
+{
+  "questionId": "665f0c2f5a1b2c3d4e5f6072",
+  "messages": [
+    { "role": "user", "content": "Why does this verb take 'is'?" }
+  ]
+}
+```
+
+Request validation (`tutorChatValidator.js`) returns
+`400 { "error": "Validation failed", "details": [...] }` before any DB/model
+call unless:
+
+- `questionId` is a 24-hex ObjectId;
+- `messages` is a non-empty array of at most **10** messages;
+- each message has `role` `user` or `assistant` only and a non-empty `content`
+  string of at most **1,000** characters (content is trimmed).
+
+Unknown questions or questions in unpublished tests return
+`404 { "error": "Question not found" }`.
+
+The server first loads the published test/question with explicit answer
+exclusions (`-questions.correctAnswer -questions.dropdownSets.correctAnswer`),
+then sends the provider a system prompt containing the Socratic rules plus the
+question `prompt`, `contextPassage`, `options` (and public dropdown choices),
+`questionType`, and skill/part. `correctAnswer` fields and the fallback
+`explanation` are never sent to the model. System rules: guide with questions,
+explain the rule/formula, give a worked example with different numbers/words,
+and **never state the correct option or final answer**.
+
+After the first AI reply, the server performs a separate answer-key read
+(`+questions.correctAnswer +questions.dropdownSets.correctAnswer`) and resolves
+correct option text(s) for `mcq_single` (text or option index) and dropdown
+questions. `replyRevealsAnswer` checks the reply case/whitespace-insensitively
+with word/phrase boundaries. If the reply leaks:
+
+1. retry once with a stricter system prompt warning (`STRICT COMPLIANCE...`);
+2. if the stricter reply is clean → return it with `source: 'ai'`,
+   `blocked: false`;
+3. if the retry still leaks, is empty, or fails → return the fallback
+   `question.explanation` (or a safe default when none exists) with
+   `source: 'fallback'`, `blocked: true`.
+
+If the initial AI call fails because AI is disabled/misconfigured/unavailable,
+the endpoint returns the same fallback with `source: 'fallback'`,
+`blocked: false` (provider failures never produce `5xx`). Success response is
+always exactly:
+
+```json
+{
+  "reply": "What is the subject of the sentence? Remember the rule for third-person singular verbs...",
+  "source": "ai",
+  "blocked": false
+}
+```
+
+Every turn is persisted to `AiTutorTurn`: one document per validated request
+message (`model: null`, `latencyMs: 0`, `blocked: false`) plus one assistant
+document with the final returned reply, configured model when AI is enabled,
+measured `latencyMs`, matching `blocked` flag, and automatic `createdAt`.
+
 ## Diagnostic evaluation
 
 `server/src/services/diagnosticEvaluationService.js` maps validated raw scores
@@ -1545,6 +1620,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/config/auth.js           # JWT secret/issuer/audience Contract
 │   ├── src/config/database.js       # Atlas URI + pool Contract
 │   ├── src/controllers/aiController.js    # GET /api/ai/health
+│   ├── src/controllers/tutorController.js # POST /api/ai/tutor/chat
 │   ├── src/controllers/authController.js  # register, login
 │   ├── src/controllers/goalController.js  # goal upsert + roadmap generation
 │   ├── src/controllers/studyPlanController.js # task completion + progress
@@ -1560,7 +1636,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/models/Submission.js     # Attempt details, hybrid scores, and status
 │   ├── src/models/Test.js           # Test schema embedding questions
 │   ├── src/models/User.js           # User schema, indexes, password hooks
-│   ├── src/routes/aiRoutes.js       # /api/ai health router
+│   ├── src/routes/aiRoutes.js       # /api/ai health + student tutor chat router
 │   ├── src/routes/authRoutes.js     # /api/auth router
 │   ├── src/routes/goalRoutes.js     # /api/goals router
 │   ├── src/routes/studyPlanRoutes.js # /api/study-plans router
@@ -1570,6 +1646,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
 │   ├── src/services/aiProvider.js   # OpenAI-compatible chat client, retry, timeout, health
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
+│   ├── src/services/tutorService.js # Socratic prompt, leak guard, fallback, transcript persistence
 │   ├── src/services/diagnosticEvaluationService.js # CEFR mapping + user level (full + placement)
 │   ├── src/services/gradingService.js # per-question lecturer grades → skill/manual/total scores
 │   ├── src/services/roadmapGenerator.js # remaining days + daily task rotation
@@ -1584,6 +1661,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/validators/submissionValidator.js # submission body, answers, and grade body validation
 │   ├── src/validators/testAuthoringValidator.js # admin test/question authoring rules
 │   ├── src/validators/testListQueryValidator.js # list type filter and placement alias
+│   ├── src/validators/tutorChatValidator.js # tutor question/message caps and roles
 │   ├── uploads/audio/                # runtime recordings (gitignored)
 │   ├── eslint.config.js             # Node globals
 │   └── package.json
@@ -1627,7 +1705,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0035-student-results-skill-history.md
 │   ├── #0036-admin-test-bank-authoring.md
 │   ├── #0037-ai-provider-runtime.md
-│   └── #0038-ai-tutor-schema-and-question-provenance.md
+│   ├── #0038-ai-tutor-schema-and-question-provenance.md
+│   └── #0039-socratic-tutor-chat-api.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1698,6 +1777,10 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── test-list.integration.test.js # opt-in published/filter/order/one-query check
 │   ├── test-model.test.js           # Test schema, embedded questions, answer hiding
 │   ├── test-repository.integration.test.js  # opt-in embedded answer projection
+│   ├── tutor-chat-routes.test.js    # student-only chat, caps, leak guard, fallback, persistence
+│   ├── tutor-chat-validator.test.js # message caps/roles/questionId validation
+│   ├── tutor-chat.integration.test.js # opt-in real stub provider + transcript round-trip
+│   ├── tutor-service.test.js        # Socratic prompt, key resolution, leak detection, fallback
 │   ├── user-model.test.js           # User schema, indexes, redaction
 │   └── user-repository.integration.test.js  # opt-in real MongoDB check
 ├── eslint.config.js                 # Root (Node) flat config
@@ -2002,6 +2085,10 @@ built with Vite for production.
 | Question provenance schema    | `node --test "tests/*.test.js"`                                                         | Hint `explanation`, `aiGenerated`, `model`, `promptVersion` defaults/trimming/visibility, backward compatibility          |
 | AiTutorTurn schema            | `node --test "tests/*.test.js"`                                                         | Required refs/role/content, defaults, latency bounds, blocked cast, createdAt-only, indexes, exported roles               |
 | AiTutorTurn integration       | `node --test "tests/*.test.js"`                                                         | Opt-in Test provenance persistence, ordered transcript turns, answer hiding, index creation, cleanup                      |
+| Tutor chat validator          | `node --test "tests/*.test.js"`                                                         | questionId, non-empty messages, 10-message/1,000-char caps, user/assistant roles, trimming, malformed entries             |
+| Tutor service                 | `node --test "tests/*.test.js"`                                                         | Socratic/strict prompts, public context no key/explanation, option key resolution, leak guard, fallback helper            |
+| Tutor chat routes             | `node --test "tests/*.test.js"`                                                         | Student guard, 400 caps, 404 missing, clean AI, strict retry, blocked/unblocked fallback, all-turn persistence            |
+| Tutor chat integration        | `node --test "tests/*.test.js"`                                                         | Opt-in local provider + DB: public context, key-after-generation guard, retry/fallback, transcript docs                   |
 | Database                      | `node --test "tests/*.test.js"`                                                         | Pool defaults and bounds, URI scheme rejection, safe disconnect                                                           |
 | User schema                   | `node --test "tests/*.test.js"`                                                         | Required fields, email normalization, enums, indexes, password hashing, JSON redaction                                    |
 | Test schema                   | `node --test "tests/*.test.js"`                                                         | Embedded question arrays, enums, defaults, nested answer hiding, `type` + placement indexes                               |
@@ -2183,6 +2270,7 @@ gitGraph
 | `design-log/#0036-admin-test-bank-authoring.md`               | AG-409 admin test create/edit and admin authoring read      |
 | `design-log/#0037-ai-provider-runtime.md`                     | AG-501 env-driven OpenAI-compatible provider and health     |
 | `design-log/#0038-ai-tutor-schema-and-question-provenance.md` | AG-502 question hint/provenance and AiTutorTurn schema      |
+| `design-log/#0039-socratic-tutor-chat-api.md`                 | AG-503 Socratic tutor chat API, leak guard, persistence     |
 
 ## Engineering rules
 
@@ -2235,6 +2323,7 @@ gitGraph
 - [x] AG-409 - Admin test bank create/edit endpoints with authoring validation
 - [x] AG-501 - Real AI provider runtime with env config, retry, timeout, and health
 - [x] AG-502 - Question hint/provenance schema and AiTutorTurn transcript collection
+- [x] AG-503 - Socratic tutor chat API with answer-leak guard and transcript persistence
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
