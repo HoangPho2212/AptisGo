@@ -145,7 +145,7 @@ Provider error detail is extracted safely from JSON (`error.message`,
 A: Public (no auth) `GET /api/ai/health` always returns HTTP `200` with exactly:
 
 ```json
-{ "enabled": true, "model": "gemini-2.0-flash", "reachable": true }
+{ "enabled": true, "model": "gemini-3.5-flash-lite", "reachable": true }
 ```
 
 - When disabled: `{ enabled: false, model: <configured model or null>, reachable: false }`
@@ -183,7 +183,7 @@ A: Only env changes:
 
 | Provider | `AI_BASE_URL` | `AI_API_KEY` | `AI_MODEL` example |
 | --- | --- | --- | --- |
-| Gemini OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | Gemini API key | `gemini-2.0-flash` |
+| Gemini OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | Gemini API key | `gemini-3.5-flash-lite` |
 | Groq | `https://api.groq.com/openai/v1` | Groq key | `llama-3.3-70b-versatile` |
 | OpenRouter | `https://openrouter.ai/api/v1` | OpenRouter key | `openai/gpt-4o-mini` |
 | Ollama (local) | `http://localhost:11434/v1` | empty (omitted header) | `llama3.1` |
@@ -361,7 +361,7 @@ Reason: operational health and future AI features must bound latency.
 called.
 
 ✅ Enabled + provider replies `{ choices:[{ message:{ content:'OK' } }] }` →
-`200 { enabled:true, model:'gemini-2.0-flash', reachable:true }`.
+`200 { enabled:true, model:'gemini-3.5-flash-lite', reachable:true }`.
 
 ❌ Health returns a stack trace or `AI_API_KEY` in the body.
 

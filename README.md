@@ -907,7 +907,7 @@ Swap providers with env changes only; no code branch is provider-specific:
 
 | Provider                 | `AI_BASE_URL`                                             | `AI_API_KEY`                 | `AI_MODEL` example        |
 | ------------------------ | --------------------------------------------------------- | ---------------------------- | ------------------------- |
-| Gemini OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | Gemini API key               | `gemini-2.0-flash`        |
+| Gemini OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | Gemini API key               | `gemini-3.5-flash-lite`   |
 | Groq                     | `https://api.groq.com/openai/v1`                          | Groq key                     | `llama-3.3-70b-versatile` |
 | OpenRouter               | `https://openrouter.ai/api/v1`                            | OpenRouter key               | `openai/gpt-4o-mini`      |
 | Ollama (local)           | `http://localhost:11434/v1`                               | leave empty (header omitted) | `llama3.1`                |
@@ -943,7 +943,7 @@ errors. `AI_API_KEY` is never included in errors or logs.
 `200` with exactly `{ enabled, model, reachable }`:
 
 ```json
-{ "enabled": true, "model": "gemini-2.0-flash", "reachable": true }
+{ "enabled": true, "model": "gemini-3.5-flash-lite", "reachable": true }
 ```
 
 - Disabled: `{ "enabled": false, "model": "<configured model or null>", "reachable": false }`
