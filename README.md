@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 5 - placement runner now supports all question types (Writing and Speaking included); AG-507 `verify:ai` complete.**
+> **Status: Sprint 5 - placement instant Gemini short-email Writing score (no Speaking in placement); AG-507 `verify:ai` complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -123,10 +123,11 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 > 6 generated questions, prints leak rate, valid rate, and p95 latency, writes a
 > dated `reports/ai-verification-<date>.md` report, and exits non-zero on any
 > leak, invalid item, or provider error. The `/placement` diagnostic runner now
-> supports all seven question types—including Writing essays, Speaking
-> recording/upload, Listening audio with the two-play limit, sentence ordering,
-> and short fields—matching the mock exam, with stored progress bumped to
-> version 2.
+> collects Reading, Listening, Core, and a short Writing email (no Speaking) and
+> asks Gemini for an instant provisional 0-50 Writing score using a compact
+> token-capped JSON prompt; successful grading completes the placement with a
+> three-skill provisional CEFR (Reading/Listening/Writing, Speaking unassessed),
+> while provider failures fall back safely to lecturer review.
 
 ---
 
@@ -556,11 +557,17 @@ FR08/ADS backlog; AG-409 covers create/edit plus the admin edit read.
 
 The endpoint grades Core, Reading, and Listening on the server from the stored
 answer keys, persists one `Submission`, and never trusts a client-provided
-score. Writing and Speaking answers are stored but left ungraded. When the stored
-test is a `diagnostic`, the same request also resolves a provisional CEFR
-baseline from the receptive skills the paper can mark and persists it to
-`User.currentLevel`; mock and practice submissions return `cefr: null` and leave
-the baseline untouched.
+score. Writing and Speaking answers in mock/practice papers are stored but left
+ungraded. For a `diagnostic`, Writing `essay_text` answers are sent to the
+configured AI provider (Gemini in the demo) with a compact short-email marker
+prompt (`max_tokens: 80`, answer truncated to 1,200 characters, strict JSON
+`{"score": 0-50}`); a valid score sets `skillScores.writing`, completes the
+placement when no other manual question remains, and resolves a provisional CEFR
+from Reading/Listening/Writing with only Speaking unassessed, persisted to
+`User.currentLevel`. If the provider is disabled, errors, or returns an invalid
+score, the submission falls back to `pending_review` with Writing `null` and the
+Reading/Listening provisional baseline. Mock and practice submissions return
+`cefr: null` and leave the baseline untouched.
 
 ```bash
 curl -X POST http://localhost:5000/api/submissions \
@@ -1480,26 +1487,33 @@ to the first three as Step 1, Step 2, and Step 3. `/tests/:id` still opens from 
 direct URL: `GET /api/tests` can list papers, but no picker screen consumes it
 yet.
 
-`/placement` renders one question at a time for all seven question types:
-`mcq_single` radios, dropdown selects, sentence ordering with fixed anchors,
-short-field inputs, essay textarea with word count/limits, speaking capture via
-the shared `SpeakingRecorder` (uploaded audio preview and busy guard), and
-listening audio via the shared two-play `ListeningAudioPlayer`. Answers live in
-an explicit version 2 `PlacementViewState` and mirror to `sessionStorage` under
-`aptis-go:placement-progress` (including listening `playCounts`) so a reload or
-visit to `/goals` keeps work. Old version 1 saved progress is discarded cleanly.
+`/placement` renders one question at a time for all supported question types
+(`mcq_single` radios, dropdown selects, sentence ordering with fixed anchors,
+short-field inputs, a bounded short-writing textarea with word count/limits, and
+listening audio via the shared two-play `ListeningAudioPlayer`); generic
+Speaking support remains in the runner for admin-created diagnostics, but the
+seeded placement paper contains **no Speaking** question and the Writing prompt
+is a short Part 2 email (20–30 words) whose textarea/API prompt are capped to
+save tokens. Answers live in an explicit version 2 `PlacementViewState` and
+mirror to `sessionStorage` under `aptis-go:placement-progress` (including
+listening `playCounts`) so a reload or visit to `/goals` keeps work. Old version
+1 saved progress is discarded cleanly.
 
 Finishing the diagnostic posts every answered question—including CSV/JSON
 shapes for sentence order, short fields, essay text, and audio
-`{ submittedAnswer: null, mediaUrl }`—to `POST /api/submissions` and shows the
-returned provisional CEFR level, assessed skills, and a note that Writing and
-Speaking are graded by a lecturer after submission (with a pending-review queue
-note when the server returns `pending_review`). Finish is disabled while an
+`{ submittedAnswer: null, mediaUrl }`—to `POST /api/submissions`. When Gemini
+returns a valid Writing score, the summary shows instant `Core`, `Reading`,
+`Listening`, and `Writing (AI provisional)` scores out of 50, the provisional
+CEFR level, assessed skills, and a note that Writing was scored provisionally by
+AI while Speaking is not included. If AI marking falls back, the summary shows
+Writing pending review and the lecturer queue note. Finish is disabled while an
 audio recording/upload is busy. The page calls `AuthProvider.updateUser` so the
 goals screen's baseline card is correct immediately, and a stored result
 rehydrates as a finished attempt; an older saved object without a result reopens
 as `ready` instead of claiming a level that was never computed. A failed
 submission keeps every answer and offers the same Finish button as a retry.
+On `/history`, completed attempts with no lecturer `manualScore`/`totalScore`
+show `Manual -`/`Total -` instead of pending-review wording.
 
 `/goals` offers the B1/B2 selector, a date-only deadline picker, and a daily
 minutes target (15-240, default 45). Validation mirrors the API: `deadline is
@@ -1965,6 +1979,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/services/aiVerificationReport.js # verify:ai Markdown report formatter/writer
 │   ├── src/services/aiVerificationService.js # verify:ai scenarios, leak/valid rates, p95
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
+│   ├── src/services/placementWritingMarkerService.js # Gemini short-email 0-50 provisional marker
 │   ├── src/services/questionGeneratorService.js # prompt shape, JSON parsing, validation, retry/dropped
 │   ├── src/services/tutorService.js # Socratic prompt, leak guard, fallback, transcript persistence
 │   ├── src/services/diagnosticEvaluationService.js # CEFR mapping + user level (full + placement)
@@ -2032,7 +2047,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0041-ai-question-generator-api.md
 │   ├── #0042-admin-generate-preview-save-draft.md
 │   ├── #0043-ai-verification-cli.md
-│   └── #0044-placement-all-question-types.md
+│   ├── #0044-placement-all-question-types.md
+│   └── #0045-placement-ai-writing-short-email.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -2076,6 +2092,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── placement-controller.test.js # placement 404 without a published diagnostic
 │   ├── placement-routes.test.js     # student-only guard and placement index
 │   ├── placement.integration.test.js # opt-in one-query <500 ms placement check
+│   ├── placement-writing-marker.test.js # Gemini short-email score, truncation, JSON parse, fallback
 │   ├── question-generator-routes.test.js # admin guard, validation, provider stub, retry, 503
 │   ├── question-generator-service.test.js # prompt shape, parsing, integrity, retry/dropped
 │   ├── question-generator-validator.test.js # skill/part/type/CEFR/topic/count validation
@@ -2280,14 +2297,16 @@ is preserved. The plaintext is never stored in MongoDB.
 
 | Paper (all published)         | Type         | Target | Minutes | Items |
 | ----------------------------- | ------------ | ------ | ------- | ----- |
-| `Placement Diagnostic (demo)` | `diagnostic` | B2     | 25      | 6     |
+| `Placement Diagnostic (demo)` | `diagnostic` | B2     | 25      | 5     |
 | `Mock Exam B2 (demo)`         | `mock`       | B2     | 40      | 8     |
 | `Practice Booster B1 (demo)`  | `practice`   | B1     | 20      | 4     |
 
 The mock paper covers all seven question types (`mcq_single`,
 `dropdown_match`, `dropdown_cloze`, `sentence_order`, `short_fields`,
-`essay_text`, `audio_record`), so every renderer can be demonstrated. Listening
-items point at `client/public/audio/demo-listening.wav`. The command prints the
+`essay_text`, `audio_record`), so every renderer can be demonstrated. The
+placement paper intentionally has no Speaking question; its Writing item is a
+short 20–30-word email prompt. Listening items point at
+`client/public/audio/demo-listening.wav`. The command prints the
 `/tests/:id` deep link for each paper; `GET /api/tests` now also lists all three
 published papers, filtered by `type`.
 Goals, study plans, and submissions are intentionally not seeded.
@@ -2428,6 +2447,7 @@ built with Vite for production.
 | Tutor chat integration        | `node --test "tests/*.test.js"`                                                         | Opt-in local provider + DB: public context, key-after-generation guard, retry/fallback, transcript docs                   |
 | AI verification (offline)     | `node --test "tests/*.test.js"`                                                         | Stub-provider 5-tutor/6-generator run, leak/valid rates, p95, failure exits, dated report, secret redaction               |
 | AI verification (live)        | `npm run verify:ai`                                                                     | Live provider gate: 5 tutor conversations (2 adversarial), 6 generated questions, metrics + report, non-zero on failure   |
+| Placement writing marker      | `node --test "tests/*.test.js"`                                                         | Compact short-email prompt, 1,200-char truncation, 80-token/temp-0 request, strict JSON score, pending fallback           |
 | Question generator validator  | `node --test "tests/*.test.js"`                                                         | Skill/part/type/CEFR enums, trimmed topic cap, integer count 1-10, malformed bodies, unknown fields                       |
 | Question generator service    | `node --test "tests/*.test.js"`                                                         | Per-type prompt shape/constraints, JSON extraction, JayContract + key integrity, retry-once/dropped semantics             |
 | Question generator routes     | `node --test "tests/*.test.js"`                                                         | Admin-only guard, 400 before provider, exact `{ questions, dropped }`, retry, malformed output, 503 provider failures     |
@@ -2486,7 +2506,7 @@ built with Vite for production.
 | Auth context                  | `npm run test:ui`                                                                       | Session restore, login/register, logout, role mismatch, 401 state reset                                                   |
 | Protected routes              | `npm run test:ui`                                                                       | Unauthenticated redirect, wrong-role denial, allowed roles, role-home redirect, access-denied recovery                    |
 | Placement ViewState           | `npm run test:ui`                                                                       | All seven answer types, sentence moves/fixed anchors, play limit, v2 hydration, finish gate, submission mapping           |
-| Placement screen              | `npm run test:ui`                                                                       | Test load, navigation, answer retention, Writing/Speaking/Listening/ordering/short fields, full submit, summary, retry    |
+| Placement screen              | `npm run test:ui`                                                                       | Test load, navigation, answer retention, short writing, AI writing score summary, full submit, fallback, retry            |
 | Goal cadence                  | `npm run test:ui`                                                                       | UTC end-of-day parsing, remaining days, tasks per day, preview caps, API validation messages                              |
 | Goal ViewState                | `npm run test:ui`                                                                       | B1/B2 targets, deadline and minutes validation, submit/success/error transitions                                          |
 | Goal screen                   | `npm run test:ui`                                                                       | B1/B2 selector, deadline picker, blocked submissions, request body, roadmap summary, server details, captured answers     |
@@ -2569,59 +2589,60 @@ gitGraph
 
 ## Documentation
 
-| File                                                          | Contents                                                    |
-| ------------------------------------------------------------- | ----------------------------------------------------------- |
-| `docx/01_SRS_Project_Overview.md`                             | Scope, roles, KPIs                                          |
-| `docx/02_SAD_System_Architecture.md`                          | C4 views, containers, components                            |
-| `docx/03_DDS_Database_Schema.md`                              | Mongoose schemas                                            |
-| `docx/04_ADS_API_Specification.md.md`                         | REST endpoints                                              |
-| `docx/05_CSG_Coding_Standards.md`                             | Security and coding directives                              |
-| `docx/06_BRD_MoSCoW_and_User_Stories.md.md`                   | Requirements and user stories                               |
-| `docx/07_STP_Test_Plan_and_RTM.md`                            | Test plan and traceability matrix                           |
-| `design-log/#0001-aptis-format-alignment.md`                  | Aptis format and scoring decisions                          |
-| `design-log/#0002-client-server-scaffold.md`                  | AG-101 scaffold, lint, and format decisions                 |
-| `design-log/#0003-mongodb-pool-user-schema.md`                | AG-102 pool, User schema, and password decisions            |
-| `design-log/#0004-auth-controller-jwt.md`                     | AG-103 register/login and JWT decisions                     |
-| `design-log/#0005-rbac-middleware.md`                         | AG-104 verifyToken and role-guard decisions                 |
-| `design-log/#0006-nosql-sanitization-error-handler.md`        | AG-105 sanitization and error Contract                      |
-| `design-log/#0007-authentication-portal.md`                   | AG-106 auth portal, role, email, and consent                |
-| `design-log/#0008-auth-context-axios-protected-routes.md`     | AG-107 AuthContext, Axios JWT, and route guards             |
-| `design-log/#0009-jest-postman-auth-tests.md`                 | AG-108 Jest and Postman TC01–TC03 evidence                  |
-| `design-log/#0010-accept-any-valid-email.md`                  | Any-email validation with optional `@fpt.edu.vn`            |
-| `design-log/#0011-integrate-aptis-logo.md`                    | Aptis logo assets and transparent backgrounds               |
-| `design-log/#0012-test-schema-embedded-questions.md`          | AG-201 embedded Test/Question schema and NFR02              |
-| `design-log/#0013-goal-study-plan-schemas.md`                 | AG-202 Goal and StudyPlan schemas                           |
-| `design-log/#0014-placement-diagnostic-endpoint.md`           | AG-203 placement endpoint, NFR01, and NFR02                 |
-| `design-log/#0015-diagnostic-cefr-evaluation.md`              | AG-204 CEFR evaluation and `currentLevel` update            |
-| `design-log/#0016-goal-roadmap-generator.md`                  | AG-205 goal upsert, remaining days, and daily tasks         |
-| `design-log/#0017-study-plan-task-completion.md`              | AG-206 task completion and derived progress                 |
-| `design-log/#0018-diagnostic-placement-and-goal-screens.md`   | AG-207 placement runner and goal setting screens            |
-| `design-log/#0019-student-dashboard-today-roadmap.md`         | AG-208 today dashboard read and checklist                   |
-| `design-log/#0020-submission-schema.md`                       | AG-301 submission details, scores, and status               |
-| `design-log/#0021-test-detail-endpoint.md`                    | AG-302 single-test delivery and hidden answers              |
-| `design-log/#0022-submission-auto-marking.md`                 | AG-303 deterministic R/L/G marking and scores               |
-| `design-log/#0023-timed-mock-exam-screen.md`                  | AG-304 timed mock exam, countdown, and auto-submit          |
-| `design-log/#0024-exam-question-palette.md`                   | AG-305 palette states, flags, and question jumping          |
-| `design-log/#0025-listening-audio-player.md`                  | AG-306 two-play listening player and play counts            |
-| `design-log/#0026-autosave-buffer-and-submit-confirmation.md` | AG-307 autosave buffer and submit confirmation              |
-| `design-log/#0027-submission-latency-profile.md`              | AG-308 NFR01 submission latency profile                     |
-| `design-log/#0028-demo-seed-script.md`                        | AG-401 demo accounts and question-bank seed                 |
-| `design-log/#0029-placement-cefr-close.md`                    | AG-402 placement marking and provisional CEFR               |
-| `design-log/#0030-test-list-endpoint.md`                      | AG-403 test list contract and placement alias               |
-| `design-log/#0031-audio-upload-endpoint.md`                   | AG-404 Multer audio upload and 10 MB cap                    |
-| `design-log/#0032-speaking-capture-upload.md`                 | AG-405 MediaRecorder capture, upload, and payload           |
-| `design-log/#0033-lecturer-queue-and-grade-endpoints.md`      | AG-406 lecturer pending queue and grade endpoint            |
-| `design-log/#0034-lecturer-review-workspace.md`               | AG-407 lecturer review workspace at `/lecturer`             |
-| `design-log/#0035-student-results-skill-history.md`           | AG-408 student results, history API, and skill trend screen |
-| `design-log/#0036-admin-test-bank-authoring.md`               | AG-409 admin test create/edit and admin authoring read      |
-| `design-log/#0037-ai-provider-runtime.md`                     | AG-501 env-driven OpenAI-compatible provider and health     |
-| `design-log/#0038-ai-tutor-schema-and-question-provenance.md` | AG-502 question hint/provenance and AiTutorTurn schema      |
-| `design-log/#0039-socratic-tutor-chat-api.md`                 | AG-503 Socratic tutor chat API, leak guard, persistence     |
-| `design-log/#0040-tutor-chat-exam-screen.md`                  | AG-504 tutor chat drawer wired into `/tests/:id`            |
-| `design-log/#0041-ai-question-generator-api.md`               | AG-505 admin AI question generator API, validation, retry   |
-| `design-log/#0042-admin-generate-preview-save-draft.md`       | AG-506 admin generator, editable preview, and draft save    |
-| `design-log/#0043-ai-verification-cli.md`                     | AG-507 live AI verification command, metrics, and report    |
-| `design-log/#0044-placement-all-question-types.md`            | Placement runner parity for all question types              |
+| File                                                          | Contents                                                        |
+| ------------------------------------------------------------- | --------------------------------------------------------------- |
+| `docx/01_SRS_Project_Overview.md`                             | Scope, roles, KPIs                                              |
+| `docx/02_SAD_System_Architecture.md`                          | C4 views, containers, components                                |
+| `docx/03_DDS_Database_Schema.md`                              | Mongoose schemas                                                |
+| `docx/04_ADS_API_Specification.md.md`                         | REST endpoints                                                  |
+| `docx/05_CSG_Coding_Standards.md`                             | Security and coding directives                                  |
+| `docx/06_BRD_MoSCoW_and_User_Stories.md.md`                   | Requirements and user stories                                   |
+| `docx/07_STP_Test_Plan_and_RTM.md`                            | Test plan and traceability matrix                               |
+| `design-log/#0001-aptis-format-alignment.md`                  | Aptis format and scoring decisions                              |
+| `design-log/#0002-client-server-scaffold.md`                  | AG-101 scaffold, lint, and format decisions                     |
+| `design-log/#0003-mongodb-pool-user-schema.md`                | AG-102 pool, User schema, and password decisions                |
+| `design-log/#0004-auth-controller-jwt.md`                     | AG-103 register/login and JWT decisions                         |
+| `design-log/#0005-rbac-middleware.md`                         | AG-104 verifyToken and role-guard decisions                     |
+| `design-log/#0006-nosql-sanitization-error-handler.md`        | AG-105 sanitization and error Contract                          |
+| `design-log/#0007-authentication-portal.md`                   | AG-106 auth portal, role, email, and consent                    |
+| `design-log/#0008-auth-context-axios-protected-routes.md`     | AG-107 AuthContext, Axios JWT, and route guards                 |
+| `design-log/#0009-jest-postman-auth-tests.md`                 | AG-108 Jest and Postman TC01–TC03 evidence                      |
+| `design-log/#0010-accept-any-valid-email.md`                  | Any-email validation with optional `@fpt.edu.vn`                |
+| `design-log/#0011-integrate-aptis-logo.md`                    | Aptis logo assets and transparent backgrounds                   |
+| `design-log/#0012-test-schema-embedded-questions.md`          | AG-201 embedded Test/Question schema and NFR02                  |
+| `design-log/#0013-goal-study-plan-schemas.md`                 | AG-202 Goal and StudyPlan schemas                               |
+| `design-log/#0014-placement-diagnostic-endpoint.md`           | AG-203 placement endpoint, NFR01, and NFR02                     |
+| `design-log/#0015-diagnostic-cefr-evaluation.md`              | AG-204 CEFR evaluation and `currentLevel` update                |
+| `design-log/#0016-goal-roadmap-generator.md`                  | AG-205 goal upsert, remaining days, and daily tasks             |
+| `design-log/#0017-study-plan-task-completion.md`              | AG-206 task completion and derived progress                     |
+| `design-log/#0018-diagnostic-placement-and-goal-screens.md`   | AG-207 placement runner and goal setting screens                |
+| `design-log/#0019-student-dashboard-today-roadmap.md`         | AG-208 today dashboard read and checklist                       |
+| `design-log/#0020-submission-schema.md`                       | AG-301 submission details, scores, and status                   |
+| `design-log/#0021-test-detail-endpoint.md`                    | AG-302 single-test delivery and hidden answers                  |
+| `design-log/#0022-submission-auto-marking.md`                 | AG-303 deterministic R/L/G marking and scores                   |
+| `design-log/#0023-timed-mock-exam-screen.md`                  | AG-304 timed mock exam, countdown, and auto-submit              |
+| `design-log/#0024-exam-question-palette.md`                   | AG-305 palette states, flags, and question jumping              |
+| `design-log/#0025-listening-audio-player.md`                  | AG-306 two-play listening player and play counts                |
+| `design-log/#0026-autosave-buffer-and-submit-confirmation.md` | AG-307 autosave buffer and submit confirmation                  |
+| `design-log/#0027-submission-latency-profile.md`              | AG-308 NFR01 submission latency profile                         |
+| `design-log/#0028-demo-seed-script.md`                        | AG-401 demo accounts and question-bank seed                     |
+| `design-log/#0029-placement-cefr-close.md`                    | AG-402 placement marking and provisional CEFR                   |
+| `design-log/#0030-test-list-endpoint.md`                      | AG-403 test list contract and placement alias                   |
+| `design-log/#0031-audio-upload-endpoint.md`                   | AG-404 Multer audio upload and 10 MB cap                        |
+| `design-log/#0032-speaking-capture-upload.md`                 | AG-405 MediaRecorder capture, upload, and payload               |
+| `design-log/#0033-lecturer-queue-and-grade-endpoints.md`      | AG-406 lecturer pending queue and grade endpoint                |
+| `design-log/#0034-lecturer-review-workspace.md`               | AG-407 lecturer review workspace at `/lecturer`                 |
+| `design-log/#0035-student-results-skill-history.md`           | AG-408 student results, history API, and skill trend screen     |
+| `design-log/#0036-admin-test-bank-authoring.md`               | AG-409 admin test create/edit and admin authoring read          |
+| `design-log/#0037-ai-provider-runtime.md`                     | AG-501 env-driven OpenAI-compatible provider and health         |
+| `design-log/#0038-ai-tutor-schema-and-question-provenance.md` | AG-502 question hint/provenance and AiTutorTurn schema          |
+| `design-log/#0039-socratic-tutor-chat-api.md`                 | AG-503 Socratic tutor chat API, leak guard, persistence         |
+| `design-log/#0040-tutor-chat-exam-screen.md`                  | AG-504 tutor chat drawer wired into `/tests/:id`                |
+| `design-log/#0041-ai-question-generator-api.md`               | AG-505 admin AI question generator API, validation, retry       |
+| `design-log/#0042-admin-generate-preview-save-draft.md`       | AG-506 admin generator, editable preview, and draft save        |
+| `design-log/#0043-ai-verification-cli.md`                     | AG-507 live AI verification command, metrics, and report        |
+| `design-log/#0044-placement-all-question-types.md`            | Placement runner parity for all question types                  |
+| `design-log/#0045-placement-ai-writing-short-email.md`        | Placement instant Gemini short-email Writing score, no Speaking |
 
 ## Engineering rules
 
@@ -2679,7 +2700,8 @@ gitGraph
 - [x] AG-505 - Admin-only AI question generator API with validation and one replacement retry
 - [x] AG-506 - Admin test bank generate, editable preview, and unpublished draft save
 - [x] AG-507 - Live `verify:ai` provider verification with leak/valid rates, p95, and dated report
-- [x] Placement runner — Writing, Speaking, Listening audio, sentence ordering, and short fields in `/placement`
+- [x] Placement runner — all question renderers in `/placement`
+- [x] Placement instant score — Gemini short-email Writing marker, no Speaking in placement, provisional 3-skill CEFR
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline

@@ -283,9 +283,11 @@ describe('Placement screen', () => {
       await screen.findByRole('heading', { name: /provisional level: b2/i })
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/writing and speaking are graded by a lecturer after submission/i)
+      screen.getByText(/writing was not automatically scored and is pending review/i)
     ).toBeInTheDocument();
-    expect(screen.getByText(/submitted to the lecturer review queue/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/writing responses were submitted to the lecturer review queue/i)
+    ).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /set your goal/i })).toHaveAttribute('href', '/goals');
 
     const submission = getApiRequests().find((request) => request.url === '/api/submissions');
@@ -435,6 +437,14 @@ describe('Placement screen', () => {
         title: PLACEMENT_ALL_TYPES_TEST.title,
         type: 'diagnostic',
       },
+      status: 'completed',
+      skillScores: { ...SUBMISSION_RESULT.skillScores, writing: 36 },
+      cefr: {
+        ...SUBMISSION_RESULT.cefr,
+        assessedSkills: ['reading', 'listening', 'writing'],
+        unassessedSkills: ['speaking'],
+        skillCefr: { reading: 'B2', listening: 'B2', writing: 'B2' },
+      },
       questionCount: 7,
       answeredCount: 7,
     };
@@ -467,8 +477,10 @@ describe('Placement screen', () => {
     await user.click(screen.getByRole('button', { name: /next question/i }));
 
     expect(screen.getByText(/question 5 of 7/i)).toBeInTheDocument();
+    expect(screen.getByText('short_writing')).toBeInTheDocument();
     const essay = screen.getByRole('textbox', { name: /write an email to a language school/i });
 
+    expect(essay).toHaveAttribute('maxlength', '600');
     await user.type(essay, 'Please send me the evening timetable.');
     expect(screen.getByText(/6 words/i)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /next question/i }));
@@ -492,7 +504,13 @@ describe('Placement screen', () => {
     expect(
       await screen.findByRole('heading', { name: /provisional level: b2/i })
     ).toBeInTheDocument();
-    expect(screen.getByText(/submitted to the lecturer review queue/i)).toBeInTheDocument();
+    expect(screen.getByText('Writing (AI provisional)')).toBeInTheDocument();
+    expect(screen.getByText('36 / 50')).toBeInTheDocument();
+    expect(screen.getByText(/writing was scored provisionally by ai/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/speaking is not included in this placement test/i)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/lecturer review queue/i)).not.toBeInTheDocument();
 
     const uploadRequest = getApiRequests().find(
       (request) => request.url === '/api/submissions/upload-audio'

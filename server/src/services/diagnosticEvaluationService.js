@@ -6,6 +6,7 @@ const User = require('../models/User');
 
 const DIAGNOSTIC_SKILLS = Object.freeze(['core', 'reading', 'listening', 'writing', 'speaking']);
 const PLACEMENT_AUTO_SKILLS = Object.freeze(['reading', 'listening']);
+const PLACEMENT_ASSESSABLE_SKILLS = Object.freeze(['reading', 'listening', 'writing']);
 const PLACEMENT_UNASSESSED_SKILLS = Object.freeze(['writing', 'speaking']);
 const MIN_SCORE = 0;
 const MAX_SCORE = 50;
@@ -100,12 +101,13 @@ async function evaluateDiagnosticForUser(userId, scores) {
 }
 
 /**
- * Validate the auto-marked scores placement can produce. Reading and Listening
- * are required inputs even when one of them is not assessed, matching the
- * submission summary shape.
+ * Validate the scores placement can produce. Reading and Listening are required
+ * inputs even when one of them is not assessed, matching the submission
+ * summary shape. Writing is optional and validated when supplied (for example,
+ * when Gemini provides an instant provisional Writing score).
  *
  * @param {unknown} scores
- * @returns {{ core: number, reading: number, listening: number }}
+ * @returns {{ core: number, reading: number, listening: number, writing?: number }}
  * @throws {DiagnosticEvaluationError}
  */
 function validatePlacementScores(scores) {
@@ -131,12 +133,29 @@ function validatePlacementScores(scores) {
     validated[skill] = value;
   }
 
+  if (scores.writing !== undefined) {
+    const value = scores.writing;
+
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new DiagnosticEvaluationError('scores.writing must be a finite number');
+    }
+
+    if (value < MIN_SCORE || value > MAX_SCORE) {
+      throw new DiagnosticEvaluationError(
+        `scores.writing must be between ${MIN_SCORE} and ${MAX_SCORE}`
+      );
+    }
+
+    validated.writing = value;
+  }
+
   return validated;
 }
 
 /**
- * Only Reading and Listening can be auto-marked here; a diagnostic with neither
- * cannot produce a baseline and must not be reported as A1.
+ * Reading, Listening, and (when Gemini grades it) Writing can be assessed in
+ * placement; a diagnostic with none of them cannot produce a baseline and must
+ * not be reported as A1.
  *
  * @param {unknown} assessedSkills
  * @returns {string[]}
@@ -152,9 +171,9 @@ function normalizeAssessedSkills(assessedSkills) {
   }
 
   for (const skill of assessedSkills) {
-    if (!PLACEMENT_AUTO_SKILLS.includes(skill)) {
+    if (!PLACEMENT_ASSESSABLE_SKILLS.includes(skill)) {
       throw new DiagnosticEvaluationError(
-        `assessedSkills must be a subset of: ${PLACEMENT_AUTO_SKILLS.join(', ')}`
+        `assessedSkills must be a subset of: ${PLACEMENT_ASSESSABLE_SKILLS.join(', ')}`
       );
     }
   }
@@ -167,8 +186,8 @@ function normalizeAssessedSkills(assessedSkills) {
 }
 
 /**
- * Map the auto-marked placement scores to a provisional CEFR baseline. Writing
- * and Speaking are excluded until a lecturer grades them.
+ * Map the placement scores to a provisional CEFR baseline. Writing is included
+ * when assessed; Speaking remains excluded until a lecturer grades it.
  *
  * @param {unknown} scores
  * @param {string[]} [assessedSkills]
@@ -178,6 +197,11 @@ function normalizeAssessedSkills(assessedSkills) {
 function evaluatePlacementScores(scores, assessedSkills = PLACEMENT_AUTO_SKILLS) {
   const validated = validatePlacementScores(scores);
   const skills = normalizeAssessedSkills(assessedSkills);
+
+  if (skills.includes('writing') && validated.writing === undefined) {
+    throw new DiagnosticEvaluationError('scores.writing must be a finite number');
+  }
+
   const evaluation = calculatePartialCefrProfile(validated, skills);
 
   return {
@@ -218,6 +242,7 @@ module.exports = {
   MIN_SCORE,
   MAX_SCORE,
   PLACEMENT_AUTO_SKILLS,
+  PLACEMENT_ASSESSABLE_SKILLS,
   PLACEMENT_UNASSESSED_SKILLS,
   DiagnosticEvaluationError,
   validateDiagnosticScores,

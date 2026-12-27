@@ -96,7 +96,11 @@ test(
       }
 
       const diagnostic = byTitle.get('Placement Diagnostic (demo)');
-      assert.equal(diagnostic.questions.length, 6);
+      assert.equal(diagnostic.questions.length, 5);
+      assert.equal(
+        diagnostic.questions.some((question) => question.questionType === 'audio_record'),
+        false
+      );
       assert.equal(byTitle.get('Mock Exam B2 (demo)').questions.length, 8);
       assert.equal(byTitle.get('Practice Booster B1 (demo)').questions.length, 4);
 

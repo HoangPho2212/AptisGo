@@ -13,6 +13,7 @@ const {
   validateSubmissionBody,
 } = require('../validators/submissionValidator');
 const { markSubmission } = require('../services/autoMarkingService');
+const { gradePlacementWriting } = require('../services/placementWritingMarkerService');
 const { applyGrades } = require('../services/gradingService');
 const { isObjectId } = require('../validators/objectIdValidator');
 
@@ -262,7 +263,26 @@ async function createSubmission(request, response) {
     return response.status(400).json({ error: VALIDATION_FAILED, details: answers.errors });
   }
 
-  const result = markSubmission(test, answers.value);
+  let result = markSubmission(test, answers.value);
+
+  if (test.type === 'diagnostic') {
+    const writingGrade = await gradePlacementWriting({ test, result });
+
+    if (writingGrade.applied) {
+      result = writingGrade.result;
+    }
+  }
+
+  const writingScored =
+    typeof result.skillScores.writing === 'number' && Number.isFinite(result.skillScores.writing);
+  const assessedSkills = PLACEMENT_AUTO_SKILLS.filter((skill) =>
+    (test.questions ?? []).some((question) => question.skill === skill)
+  );
+
+  if (writingScored && (test.questions ?? []).some((question) => question.skill === 'writing')) {
+    assessedSkills.push('writing');
+  }
+
   const placement =
     test.type === 'diagnostic'
       ? await evaluatePlacementForUser(
@@ -271,10 +291,9 @@ async function createSubmission(request, response) {
             core: result.skillScores.core,
             reading: result.skillScores.reading,
             listening: result.skillScores.listening,
+            ...(writingScored ? { writing: result.skillScores.writing } : {}),
           },
-          PLACEMENT_AUTO_SKILLS.filter((skill) =>
-            (test.questions ?? []).some((question) => question.skill === skill)
-          )
+          assessedSkills
         )
       : null;
 
