@@ -12,7 +12,7 @@ function QuestionMeta({ question, index }) {
         Item {index + 1} · {question.skill} part {question.part}
       </span>
       <span className="text-[11px] font-medium tracking-[0.14em] text-slate-500 uppercase">
-        {question.questionType}
+        {question.questionType === 'essay_text' ? 'short_writing' : question.questionType}
       </span>
     </div>
   );
@@ -183,6 +183,10 @@ function EssayText({ question, answer, promptId, disabled, onEssayChange }) {
     Number.isFinite(question.minWords) || Number.isFinite(question.maxWords)
       ? `Write ${question.minWords ?? 0}–${question.maxWords ?? '?'} words. `
       : '';
+  const maxLength =
+    Number.isFinite(question.maxWords) && question.maxWords > 0
+      ? Math.min(20000, Math.max(200, question.maxWords * 12))
+      : 20000;
 
   return (
     <div className="mt-5">
@@ -190,8 +194,9 @@ function EssayText({ question, answer, promptId, disabled, onEssayChange }) {
         aria-labelledby={promptId}
         value={text}
         disabled={disabled}
-        maxLength={20000}
-        rows={8}
+        maxLength={maxLength}
+        rows={5}
+        placeholder="Write a short response..."
         onChange={(event) => onEssayChange(event.target.value)}
         className="w-full rounded-xl border border-white/10 bg-slate-950/60 px-4 py-3 text-sm leading-6 text-slate-100 outline-none transition focus:border-teal-400 focus:ring-2 focus:ring-teal-400/20 disabled:cursor-not-allowed disabled:opacity-60"
       />

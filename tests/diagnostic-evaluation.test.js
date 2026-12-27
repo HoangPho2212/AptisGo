@@ -245,3 +245,47 @@ test('placement evaluator: rejects an unknown assessed skill', () => {
       /assessedSkills/i.test(error.message)
   );
 });
+
+test('placement evaluator: includes an AI-graded writing score and leaves only speaking unassessed', () => {
+  const evaluation = evaluatePlacementScores(
+    { core: 40, reading: 40, listening: 40, writing: 32 },
+    ['reading', 'listening', 'writing']
+  );
+
+  assert.deepEqual(evaluation.assessedSkills, ['reading', 'listening', 'writing']);
+  assert.deepEqual(evaluation.unassessedSkills, ['speaking']);
+  assert.deepEqual(evaluation.skillScores, { reading: 40, listening: 40, writing: 32 });
+  assert.equal(evaluation.skillCefr.reading, 'B2');
+  assert.equal(evaluation.skillCefr.writing, 'A2');
+  assert.equal(evaluation.finalCefr, 'A2');
+  assert.equal(evaluation.provisional, true);
+});
+
+test('placement evaluator: requires and validates writing when it is assessed', () => {
+  assert.throws(
+    () =>
+      evaluatePlacementScores({ core: 40, reading: 40, listening: 40 }, [
+        'reading',
+        'listening',
+        'writing',
+      ]),
+    (error) =>
+      error instanceof DiagnosticEvaluationError &&
+      error.statusCode === 400 &&
+      error.message === 'scores.writing must be a finite number'
+  );
+
+  for (const value of [-1, 51, '32', NaN, Infinity]) {
+    assert.throws(
+      () =>
+        evaluatePlacementScores({ core: 40, reading: 40, listening: 40, writing: value }, [
+          'reading',
+          'listening',
+          'writing',
+        ]),
+      (error) =>
+        error instanceof DiagnosticEvaluationError && /scores\.writing/i.test(error.message),
+      String(value)
+    );
+  }
+});

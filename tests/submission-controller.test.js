@@ -331,6 +331,68 @@ test('createSubmission evaluates a diagnostic and persists the provisional CEFR'
   });
 });
 
+test('createSubmission uses Gemini writing score and completes a placement instantly', async () => {
+  const savedEnv = {};
+  const savedFetch = globalThis.fetch;
+  const aiKeys = ['AI_ENABLED', 'AI_BASE_URL', 'AI_API_KEY', 'AI_MODEL'];
+
+  for (const key of aiKeys) {
+    savedEnv[key] = process.env[key];
+  }
+
+  process.env.AI_ENABLED = 'true';
+  process.env.AI_BASE_URL = 'http://stub.example.test/v1';
+  process.env.AI_API_KEY = 'stub-secret-key';
+  process.env.AI_MODEL = 'stub-model';
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    json: async () => ({ choices: [{ message: { content: '{"score": 36}' } }] }),
+    text: async () => JSON.stringify({ choices: [{ message: { content: '{"score": 36}' } }] }),
+  });
+
+  try {
+    await withStubs(async () => {
+      stubFindOne(DIAGNOSTIC_TEST);
+      const created = stubCreate();
+      const userUpdate = stubUserUpdate('B2');
+
+      const response = createResponse();
+      await createSubmission(requestFor(DIAGNOSTIC_BODY), response);
+
+      assert.equal(response.statusCode, 201);
+      assert.equal(created.count, 1);
+      assert.equal(userUpdate.count, 1);
+      assert.deepEqual(userUpdate.update, { $set: { currentLevel: 'B2' } });
+      assert.equal(created.payload.status, 'completed');
+      assert.equal(created.payload.skillScores.writing, 36);
+      assert.equal(created.payload.autoScore, 150);
+      assert.equal(created.payload.manualScore, null);
+      assert.equal(created.payload.totalScore, 136);
+      assert.equal(created.payload.details[3].autoScore, 0);
+      assert.equal(response.body.status, 'completed');
+      assert.equal(response.body.skillScores.writing, 36);
+      assert.equal(response.body.cefr.finalCefr, 'B2');
+      assert.equal(response.body.cefr.provisional, true);
+      assert.deepEqual(response.body.cefr.assessedSkills, ['reading', 'listening', 'writing']);
+      assert.deepEqual(response.body.cefr.unassessedSkills, ['speaking']);
+      assert.equal(response.body.currentLevel, 'B2');
+      assert.equal(JSON.stringify(response.body).includes('stub-secret-key'), false);
+    });
+  } finally {
+    for (const key of aiKeys) {
+      if (savedEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedEnv[key];
+      }
+    }
+
+    globalThis.fetch = savedFetch;
+  }
+});
+
 test('createSubmission does not persist a baseline when the diagnostic has nothing assessable', async () => {
   await withStubs(async () => {
     stubFindOne({

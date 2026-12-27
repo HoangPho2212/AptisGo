@@ -127,12 +127,16 @@ function AttemptCard({ submission }) {
         </p>
         <p className="rounded-xl border border-white/5 bg-white/[0.03] px-3 py-2 text-slate-200">
           {submission.manualScore === null
-            ? 'Manual awaiting review'
+            ? pending
+              ? 'Manual awaiting review'
+              : 'Manual -'
             : `Manual ${submission.manualScore} / 100`}
         </p>
         <p className="rounded-xl border border-white/5 bg-white/[0.03] px-3 py-2 text-slate-200">
           {submission.totalScore === null
-            ? 'Total pending review'
+            ? pending
+              ? 'Total pending review'
+              : 'Total -'
             : `Total ${submission.totalScore} / 200`}
         </p>
       </div>

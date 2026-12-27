@@ -272,6 +272,40 @@ describe('Student results and skill history screen', () => {
     expect(historyRequests()).toHaveLength(2);
   });
 
+  it('shows completed placement attempts with AI writing score and dashes for manual fields', async () => {
+    const placementAttempt = {
+      ...COMPLETED_ATTEMPT,
+      id: 'sub-placement-ai',
+      test: { id: 'test-placement', title: 'Placement Diagnostic (demo)', type: 'diagnostic' },
+      status: 'completed',
+      manualScore: null,
+      totalScore: null,
+      skillScores: { core: 50, reading: 40, listening: 30, writing: 36, speaking: null },
+      details: [
+        {
+          ...COMPLETED_ATTEMPT.details[0],
+          lecturerScore: null,
+          lecturerFeedback: null,
+        },
+      ],
+    };
+
+    serveHistory({ get: () => ({ status: 200, data: historyPayload([placementAttempt]) }) });
+
+    renderAt('/history');
+
+    const card = await screen.findByRole('article', {
+      name: /placement diagnostic \(demo\) attempt/i,
+    });
+
+    expect(within(card).getByText('Completed')).toBeInTheDocument();
+    expect(within(card).getByText('Manual -')).toBeInTheDocument();
+    expect(within(card).getByText('Total -')).toBeInTheDocument();
+    expect(within(card).getByText('Writing 36')).toBeInTheDocument();
+    expect(within(card).getByText(/Speaking\s[-—]/)).toBeInTheDocument();
+    expect(within(card).queryByText(/awaiting review/i)).not.toBeInTheDocument();
+  });
+
   it('denies a lecturer access to the student history screen', async () => {
     sessionStorage.clear();
     saveSession({

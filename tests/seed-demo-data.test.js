@@ -119,7 +119,21 @@ test('buildDemoTestDocuments keeps the three published papers separate', () => {
     assert.equal(Object.hasOwn(document, 'key'), false, 'the internal key must not be persisted');
   }
 
-  assert.equal(testByType(documents, 'diagnostic').questions.length, 6);
+  const diagnostic = testByType(documents, 'diagnostic');
+  const writing = diagnostic.questions.find((question) => question.skill === 'writing');
+
+  assert.equal(diagnostic.questions.length, 5);
+  assert.equal(
+    diagnostic.questions.some((question) => question.skill === 'speaking'),
+    false,
+    'placement must not include Speaking'
+  );
+  assert.equal(diagnostic.skillModules.includes('speaking'), false);
+  assert.equal(writing.questionType, 'essay_text');
+  assert.equal(writing.part, 2);
+  assert.match(writing.prompt, /short email/i);
+  assert.equal(writing.minWords, 20);
+  assert.equal(writing.maxWords, 30);
   assert.equal(testByType(documents, 'mock').questions.length, 8);
   assert.equal(testByType(documents, 'practice').questions.length, 4);
 });

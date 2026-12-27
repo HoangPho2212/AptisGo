@@ -79,6 +79,19 @@ function PlacementSummary({ viewState, onReview }) {
   const answered = countAnsweredQuestions(viewState);
   const cefr = viewState.result?.cefr ?? null;
   const level = cefr?.finalCefr ?? viewState.result?.currentLevel ?? null;
+  const skillScores = viewState.result?.skillScores ?? {};
+  const writingScore =
+    typeof skillScores.writing === 'number' && Number.isFinite(skillScores.writing)
+      ? skillScores.writing
+      : null;
+  const scoreItems = [
+    { skill: 'core', label: 'Core', value: skillScores.core },
+    { skill: 'reading', label: 'Reading', value: skillScores.reading },
+    { skill: 'listening', label: 'Listening', value: skillScores.listening },
+    ...(writingScore !== null
+      ? [{ skill: 'writing', label: 'Writing (AI provisional)', value: writingScore }]
+      : []),
+  ].filter((entry) => typeof entry.value === 'number' && Number.isFinite(entry.value));
 
   return (
     <section className="rounded-[2rem] border border-emerald-400/30 bg-emerald-400/10 p-6">
@@ -92,15 +105,35 @@ function PlacementSummary({ viewState, onReview }) {
         {answered} of {answerable} answers captured and submitted to the server.
       </p>
 
+      {scoreItems.length > 0 ? (
+        <dl
+          aria-label="Placement skill scores"
+          className="mt-4 flex flex-wrap gap-2 text-xs font-semibold"
+        >
+          {scoreItems.map((entry) => (
+            <div
+              key={entry.skill}
+              className="rounded-xl border border-emerald-300/25 bg-emerald-300/10 px-3 py-2"
+            >
+              <dt className="text-emerald-100/80">{entry.label}</dt>
+              <dd className="mt-0.5 text-sm text-white">{entry.value} / 50</dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+
       {level ? (
         <>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-300">
-            This baseline is provisional because Writing and Speaking are graded by a lecturer after
-            submission. A lecturer review completes the four-skill profile.
+            {writingScore !== null
+              ? 'Writing was scored provisionally by AI (Gemini) for this placement baseline. Speaking is not included in this placement test.'
+              : viewState.result?.status === 'pending_review'
+                ? 'Writing was not automatically scored and is pending review. Speaking is not included in this placement test.'
+                : 'Writing and Speaking are not included in this placement test.'}
           </p>
           {viewState.result?.status === 'pending_review' ? (
             <p className="mt-2 max-w-2xl text-sm leading-6 text-emerald-100">
-              Writing and Speaking responses were submitted to the lecturer review queue.
+              Writing responses were submitted to the lecturer review queue.
             </p>
           ) : null}
           {Array.isArray(cefr?.assessedSkills) && cefr.assessedSkills.length > 0 ? (
