@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import { saveSession } from '../client/src/auth/authStorage.js';
 import { readSession } from '../client/src/auth/authStorage.js';
+import { initialSentenceOrder } from '../client/src/exam/examViewState.js';
 import { PLACEMENT_PROGRESS_KEY } from '../client/src/placement/placementProgressStorage.js';
 import {
   getApiRequests,
@@ -11,7 +12,19 @@ import {
   installApiAdapter,
   resetApiAdapter,
 } from './auth-test-utils.jsx';
-import { PLACEMENT_TEST, STUDENT_SESSION, renderAt } from './screen-fixtures.jsx';
+import {
+  PLACEMENT_ALL_TYPES_TEST,
+  PLACEMENT_TEST,
+  STUDENT_SESSION,
+  renderAt,
+} from './screen-fixtures.jsx';
+
+const UPLOAD_URL = '/uploads/audio/3f0c3a2e-1b6c-4f1f-9c2a-0d5e7a8b9c10.webm';
+const TWO_QUESTION_TEST = {
+  ...PLACEMENT_TEST,
+  questionCount: 2,
+  questions: PLACEMENT_TEST.questions.slice(0, 2),
+};
 
 const SUBMISSION_RESULT = {
   id: 'submission-1',
@@ -36,32 +49,146 @@ const SUBMISSION_RESULT = {
   createdAt: '2026-11-15T09:40:00.000Z',
 };
 
-function servePlacement(test = PLACEMENT_TEST) {
+let originalMediaRecorder;
+let originalMediaDevices;
+let recorderInstances = [];
+
+function fakeTrack() {
+  return { stop: vi.fn() };
+}
+
+function fakeStream() {
+  const tracks = [fakeTrack()];
+
+  return { tracks, getTracks: () => tracks };
+}
+
+class FakeMediaRecorder {
+  static chunk = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/webm' });
+
+  static isTypeSupported = vi.fn((type) => type === 'audio/webm;codecs=opus');
+
+  constructor(stream, options = {}) {
+    this.stream = stream;
+    this.mimeType = options.mimeType;
+    this.state = 'inactive';
+    this.listeners = new Map();
+    recorderInstances.push(this);
+  }
+
+  addEventListener(type, listener) {
+    const listeners = this.listeners.get(type) ?? [];
+
+    listeners.push(listener);
+    this.listeners.set(type, listeners);
+  }
+
+  dispatch(type, event = {}) {
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener(event);
+    }
+  }
+
+  start() {
+    this.state = 'recording';
+    this.dispatch('start');
+  }
+
+  stop() {
+    if (this.state === 'inactive') {
+      return;
+    }
+
+    this.state = 'inactive';
+    this.dispatch('dataavailable', { data: FakeMediaRecorder.chunk });
+    this.dispatch('stop');
+  }
+}
+
+function installMediaRecorder() {
+  globalThis.MediaRecorder = FakeMediaRecorder;
+}
+
+function installMicrophone() {
+  const stream = fakeStream();
+  const getUserMedia = vi.fn(async () => stream);
+
+  Object.defineProperty(navigator, 'mediaDevices', {
+    configurable: true,
+    value: { getUserMedia },
+  });
+
+  return { getUserMedia, stream };
+}
+
+function restoreMediaGlobals() {
+  if (originalMediaRecorder === undefined) {
+    delete globalThis.MediaRecorder;
+  } else {
+    globalThis.MediaRecorder = originalMediaRecorder;
+  }
+
+  if (originalMediaDevices === undefined) {
+    delete navigator.mediaDevices;
+  } else {
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: originalMediaDevices,
+    });
+  }
+}
+
+async function flushMicrotasks() {
+  await act(async () => {
+    for (let index = 0; index < 10; index += 1) {
+      await Promise.resolve();
+    }
+  });
+}
+
+function servePlacement(test = PLACEMENT_TEST, result = SUBMISSION_RESULT) {
   installApiAdapter((config) => {
     if (config.url === '/api/tests/placement') {
       return { status: 200, data: test };
     }
 
+    if (config.url === '/api/submissions/upload-audio' && config.method === 'post') {
+      return { status: 201, data: { mediaUrl: UPLOAD_URL } };
+    }
+
     if (config.url === '/api/submissions' && config.method === 'post') {
-      return { status: 201, data: SUBMISSION_RESULT };
+      return { status: 201, data: result };
     }
 
     return { status: 404, data: { error: 'Not found' } };
   });
 }
 
-async function answerFirstQuestion(user) {
-  await screen.findByText(/question 1 of 3/i);
+async function answerFirstQuestion(user, total = 3) {
+  await screen.findByText(new RegExp(`question 1 of ${total}`, 'i'));
   await user.click(screen.getByRole('radio', { name: 'goes' }));
   await user.click(screen.getByRole('button', { name: /next question/i }));
+}
+
+async function recordSpeakingAnswer(user) {
+  await user.click(screen.getByRole('button', { name: /start recording/i }));
+  await flushMicrotasks();
+  fireEvent.click(screen.getByRole('button', { name: /stop recording/i }));
+  await flushMicrotasks();
+  expect(await screen.findByText(/recording uploaded/i)).toBeInTheDocument();
 }
 
 beforeEach(() => {
   sessionStorage.clear();
   saveSession(STUDENT_SESSION);
+  recorderInstances = [];
+  originalMediaRecorder = globalThis.MediaRecorder;
+  originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')?.value;
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  restoreMediaGlobals();
   resetApiAdapter();
   sessionStorage.clear();
 });
@@ -106,7 +233,9 @@ describe('Placement screen', () => {
     expect(screen.getByRole('radio', { name: 'goes' })).toBeChecked();
   });
 
-  it('acknowledges question types the runner cannot answer yet', async () => {
+  it('renders the Speaking recorder instead of the old unsupported notice', async () => {
+    installMediaRecorder();
+    installMicrophone();
     servePlacement();
     const user = userEvent.setup();
 
@@ -117,11 +246,13 @@ describe('Placement screen', () => {
     await user.click(screen.getByRole('button', { name: /next question/i }));
 
     expect(screen.getByText(/question 3 of 3/i)).toBeInTheDocument();
-    expect(screen.getByText(/not part of this runner yet/i)).toBeInTheDocument();
+    expect(screen.queryByText(/not part of this runner yet/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/you will have 0:30 to record/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start recording' })).toBeEnabled();
   });
 
   it('only enables finishing once every answerable question is answered', async () => {
-    servePlacement();
+    servePlacement(TWO_QUESTION_TEST);
     const user = userEvent.setup();
 
     renderAt('/placement');
@@ -129,7 +260,7 @@ describe('Placement screen', () => {
 
     expect(finish).toBeDisabled();
 
-    await answerFirstQuestion(user);
+    await answerFirstQuestion(user, 2);
     expect(finish).toBeDisabled();
 
     await user.selectOptions(screen.getByLabelText('Opening time'), 'nine');
@@ -139,11 +270,11 @@ describe('Placement screen', () => {
   });
 
   it('submits the captured answers and shows the provisional CEFR', async () => {
-    servePlacement();
+    servePlacement(TWO_QUESTION_TEST);
     const user = userEvent.setup();
 
     renderAt('/placement');
-    await answerFirstQuestion(user);
+    await answerFirstQuestion(user, 2);
     await user.selectOptions(screen.getByLabelText('Opening time'), 'nine');
     await user.selectOptions(screen.getByLabelText('Place'), 'library');
     await user.click(screen.getByRole('button', { name: /finish diagnostic/i }));
@@ -151,7 +282,10 @@ describe('Placement screen', () => {
     expect(
       await screen.findByRole('heading', { name: /provisional level: b2/i })
     ).toBeInTheDocument();
-    expect(screen.getByText(/writing and speaking are not assessed/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/writing and speaking are graded by a lecturer after submission/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/submitted to the lecturer review queue/i)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /set your goal/i })).toHaveAttribute('href', '/goals');
 
     const submission = getApiRequests().find((request) => request.url === '/api/submissions');
@@ -159,7 +293,7 @@ describe('Placement screen', () => {
     expect(submission).toBeDefined();
     expect(submission.method).toBe('post');
     expect(JSON.parse(submission.data)).toEqual({
-      testId: PLACEMENT_TEST.id,
+      testId: TWO_QUESTION_TEST.id,
       answers: [
         { questionId: 'q1', submittedAnswer: 1 },
         { questionId: 'q2', submittedAnswer: { s1: 0, s2: 0 } },
@@ -174,7 +308,7 @@ describe('Placement screen', () => {
 
     installApiAdapter((config) => {
       if (config.url === '/api/tests/placement') {
-        return { status: 200, data: PLACEMENT_TEST };
+        return { status: 200, data: TWO_QUESTION_TEST };
       }
 
       if (config.url === '/api/submissions' && config.method === 'post') {
@@ -192,7 +326,7 @@ describe('Placement screen', () => {
     const user = userEvent.setup();
 
     renderAt('/placement');
-    await answerFirstQuestion(user);
+    await answerFirstQuestion(user, 2);
     await user.selectOptions(screen.getByLabelText('Opening time'), 'nine');
     await user.selectOptions(screen.getByLabelText('Place'), 'library');
     await user.click(screen.getByRole('button', { name: /finish diagnostic/i }));
@@ -213,12 +347,13 @@ describe('Placement screen', () => {
     sessionStorage.setItem(
       PLACEMENT_PROGRESS_KEY,
       JSON.stringify({
-        version: 1,
-        test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 2 },
+        version: 2,
+        test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 3 },
         answers: {
           q1: { kind: 'option', optionIndex: 1 },
           q2: { kind: 'dropdowns', selections: { s1: 0, s2: 1 } },
         },
+        playCounts: {},
         currentIndex: 0,
         completedAt: '2026-11-15T09:40:00.000Z',
         result: SUBMISSION_RESULT,
@@ -239,9 +374,10 @@ describe('Placement screen', () => {
     sessionStorage.setItem(
       PLACEMENT_PROGRESS_KEY,
       JSON.stringify({
-        version: 1,
-        test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 2 },
+        version: 2,
+        test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 3 },
         answers: { q1: { kind: 'option', optionIndex: 1 } },
+        playCounts: {},
         currentIndex: 1,
         completedAt: null,
         updatedAt: '2026-11-15T09:30:00.000Z',
@@ -252,7 +388,7 @@ describe('Placement screen', () => {
     renderAt('/placement');
 
     expect(await screen.findByText(/question 2 of 3/i)).toBeInTheDocument();
-    expect(screen.getByText(/1 of 2 answers captured/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 of 3 answers captured/i)).toBeInTheDocument();
   });
 
   it('explains when no diagnostic is published', async () => {
@@ -288,5 +424,99 @@ describe('Placement screen', () => {
     await user.click(screen.getByRole('button', { name: /try again/i }));
 
     expect(await screen.findByText(/question 1 of 3/i)).toBeInTheDocument();
+  });
+
+  it('captures Writing, Speaking, ordering, short fields, and Listening then submits every answer type', async () => {
+    const allResult = {
+      ...SUBMISSION_RESULT,
+      id: 'submission-all-types',
+      test: {
+        id: PLACEMENT_ALL_TYPES_TEST.id,
+        title: PLACEMENT_ALL_TYPES_TEST.title,
+        type: 'diagnostic',
+      },
+      questionCount: 7,
+      answeredCount: 7,
+    };
+
+    installMediaRecorder();
+    installMicrophone();
+    servePlacement(PLACEMENT_ALL_TYPES_TEST, allResult);
+    const user = userEvent.setup();
+
+    renderAt('/placement');
+
+    expect(await screen.findByText(/question 1 of 7/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'goes' }));
+    await user.click(screen.getByRole('button', { name: /next question/i }));
+
+    expect(screen.getByText(/question 2 of 7/i)).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Opening time'), 'nine');
+    await user.click(screen.getByRole('button', { name: /next question/i }));
+
+    expect(screen.getByText(/question 3 of 7/i)).toBeInTheDocument();
+    expect(screen.getByText('The manager opened the meeting.')).toBeInTheDocument();
+    expect(screen.getByText('The team reviewed the results.')).toBeInTheDocument();
+    expect(screen.getByText('They agreed on the next steps.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Move up 3' }));
+    await user.click(screen.getByRole('button', { name: /next question/i }));
+
+    expect(screen.getByText(/question 4 of 7/i)).toBeInTheDocument();
+    await user.type(screen.getByLabelText('Full name'), 'Amina');
+    await user.type(screen.getByLabelText('City'), 'London');
+    await user.click(screen.getByRole('button', { name: /next question/i }));
+
+    expect(screen.getByText(/question 5 of 7/i)).toBeInTheDocument();
+    const essay = screen.getByRole('textbox', { name: /write an email to a language school/i });
+
+    await user.type(essay, 'Please send me the evening timetable.');
+    expect(screen.getByText(/6 words/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /next question/i }));
+
+    expect(screen.getByText(/question 6 of 7/i)).toBeInTheDocument();
+    expect(screen.getByText(/you will have 0:45 to record/i)).toBeInTheDocument();
+    await recordSpeakingAnswer(user);
+    expect(screen.getByLabelText('Your recording')).toHaveAttribute('src', UPLOAD_URL);
+    await user.click(screen.getByRole('button', { name: /next question/i }));
+
+    expect(screen.getByText(/question 7 of 7/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Play audio' })).toBeEnabled();
+    expect(screen.getByText('0 of 2 plays used')).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'At a train station' }));
+
+    const finish = screen.getByRole('button', { name: /finish diagnostic/i });
+
+    expect(finish).toBeEnabled();
+    await user.click(finish);
+
+    expect(
+      await screen.findByRole('heading', { name: /provisional level: b2/i })
+    ).toBeInTheDocument();
+    expect(screen.getByText(/submitted to the lecturer review queue/i)).toBeInTheDocument();
+
+    const uploadRequest = getApiRequests().find(
+      (request) => request.url === '/api/submissions/upload-audio'
+    );
+
+    expect(uploadRequest).toBeDefined();
+    expect(getAuthorizationHeader(uploadRequest)).toBe('Bearer signed.jwt.token');
+
+    const submission = getApiRequests().find((request) => request.url === '/api/submissions');
+    const expectedOrder = [...initialSentenceOrder(PLACEMENT_ALL_TYPES_TEST.questions[2])];
+
+    [expectedOrder[1], expectedOrder[2]] = [expectedOrder[2], expectedOrder[1]];
+
+    expect(JSON.parse(submission.data)).toEqual({
+      testId: PLACEMENT_ALL_TYPES_TEST.id,
+      answers: [
+        { questionId: 'p-mcq', submittedAnswer: 1 },
+        { questionId: 'p-dropdown', submittedAnswer: { d1: 0 } },
+        { questionId: 'p-sentence', submittedAnswer: expectedOrder },
+        { questionId: 'p-fields', submittedAnswer: { name: 'Amina', city: 'London' } },
+        { questionId: 'p-essay', submittedAnswer: 'Please send me the evening timetable.' },
+        { questionId: 'p-audio', submittedAnswer: null, mediaUrl: UPLOAD_URL },
+        { questionId: 'p-listening', submittedAnswer: 2 },
+      ],
+    });
   });
 });

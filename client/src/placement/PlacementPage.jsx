@@ -7,6 +7,7 @@ import PlacementQuestionCard from './PlacementQuestionCard.jsx';
 import { fetchPlacementTest, submitPlacement } from './api.js';
 import { readPlacementProgress, savePlacementProgress } from './placementProgressStorage.js';
 import {
+  audioUrlFor,
   canFinishPlacement,
   countAnswerableQuestions,
   countAnsweredQuestions,
@@ -14,14 +15,20 @@ import {
   getCurrentQuestion,
   hydratePlacementViewState,
   nextQuestion,
+  playsUsedFor,
   previousQuestion,
   toPlacementAnswers,
+  withAudioAnswer,
   withDropdownAnswer,
+  withEssayAnswer,
+  withFieldAnswer,
   withOptionAnswer,
   withPlacementError,
   withPlacementResult,
   withPlacementSubmitError,
   withPlacementSubmitting,
+  withSentenceMove,
+  withTrackPlay,
 } from './placementViewState.js';
 
 const SECONDARY_BUTTON =
@@ -82,15 +89,20 @@ function PlacementSummary({ viewState, onReview }) {
         {level ? `Provisional level: ${level}` : 'Answers captured'}
       </h2>
       <p className="mt-2 text-sm text-emerald-50">
-        {answered} of {answerable} answers captured and marked on the server.
+        {answered} of {answerable} answers captured and submitted to the server.
       </p>
 
       {level ? (
         <>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-300">
-            This baseline is provisional because Writing and Speaking are not assessed in the
-            placement runner. A lecturer review completes the four-skill profile.
+            This baseline is provisional because Writing and Speaking are graded by a lecturer after
+            submission. A lecturer review completes the four-skill profile.
           </p>
+          {viewState.result?.status === 'pending_review' ? (
+            <p className="mt-2 max-w-2xl text-sm leading-6 text-emerald-100">
+              Writing and Speaking responses were submitted to the lecturer review queue.
+            </p>
+          ) : null}
           {Array.isArray(cefr?.assessedSkills) && cefr.assessedSkills.length > 0 ? (
             <p className="mt-2 text-xs font-medium tracking-[0.12em] text-emerald-200 uppercase">
               Assessed: {cefr.assessedSkills.join(' · ')}
@@ -119,6 +131,7 @@ export default function PlacementPage() {
   const { user, updateUser } = useAuth();
   const [viewState, setViewState] = useState(createPlacementViewState);
   const [reloadCount, setReloadCount] = useState(0);
+  const [audioBusyIds, setAudioBusyIds] = useState(() => new Set());
 
   useEffect(() => {
     if (!user) {
@@ -128,6 +141,7 @@ export default function PlacementPage() {
     let active = true;
 
     setViewState(createPlacementViewState());
+    setAudioBusyIds(new Set());
 
     fetchPlacementTest()
       .then((test) => {
@@ -167,9 +181,28 @@ export default function PlacementPage() {
   const totalQuestions = viewState.test?.questions?.length ?? 0;
   const answerable = countAnswerableQuestions(viewState.test);
   const answered = countAnsweredQuestions(viewState);
+  const audioBusy = audioBusyIds.size > 0;
+
+  function handleAudioBusyChange(questionId, busy) {
+    setAudioBusyIds((current) => {
+      if (current.has(questionId) === busy) {
+        return current;
+      }
+
+      const next = new Set(current);
+
+      if (busy) {
+        next.add(questionId);
+      } else {
+        next.delete(questionId);
+      }
+
+      return next;
+    });
+  }
 
   async function handleFinish() {
-    if (!canFinishPlacement(viewState)) {
+    if (!canFinishPlacement(viewState) || audioBusy) {
       return;
     }
 
@@ -319,6 +352,9 @@ export default function PlacementPage() {
                     question={question}
                     answer={question ? viewState.answers[question.id] : undefined}
                     index={viewState.currentIndex}
+                    disabled={viewState.submitStatus === 'submitting'}
+                    playsUsed={question ? playsUsedFor(viewState, question.id) : 0}
+                    audioUrl={question ? audioUrlFor(viewState, question.id) : null}
                     onOption={(optionIndex) =>
                       setViewState((current) => withOptionAnswer(current, question.id, optionIndex))
                     }
@@ -326,6 +362,26 @@ export default function PlacementPage() {
                       setViewState((current) =>
                         withDropdownAnswer(current, question.id, setId, optionIndex)
                       )
+                    }
+                    onSentenceMove={(position, direction) =>
+                      setViewState((current) =>
+                        withSentenceMove(current, question.id, position, direction)
+                      )
+                    }
+                    onFieldChange={(fieldId, value) =>
+                      setViewState((current) =>
+                        withFieldAnswer(current, question.id, fieldId, value)
+                      )
+                    }
+                    onEssayChange={(value) =>
+                      setViewState((current) => withEssayAnswer(current, question.id, value))
+                    }
+                    onAudioUploaded={(url) =>
+                      setViewState((current) => withAudioAnswer(current, question.id, url))
+                    }
+                    onAudioBusyChange={(busy) => handleAudioBusyChange(question.id, busy)}
+                    onPlayStarted={() =>
+                      setViewState((current) => withTrackPlay(current, question.id))
                     }
                   />
                 </div>
@@ -352,7 +408,7 @@ export default function PlacementPage() {
                     <button
                       type="button"
                       onClick={handleFinish}
-                      disabled={!canFinishPlacement(viewState)}
+                      disabled={!canFinishPlacement(viewState) || audioBusy}
                       className={PRIMARY_BUTTON}
                     >
                       {viewState.submitStatus === 'submitting'
@@ -361,6 +417,11 @@ export default function PlacementPage() {
                     </button>
                   </div>
                 </div>
+                {audioBusy ? (
+                  <p className="mt-3 text-xs font-medium text-amber-200">
+                    Finish or stop your recording before submitting.
+                  </p>
+                ) : null}
               </section>
             )}
           </>
