@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 5 - AG-504 tutor chat wired into the exam screen complete.**
+> **Status: Sprint 5 - AG-505 AI question generator API complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -108,7 +108,12 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 > retry, then explanation fallback), and persists every request turn plus the
 > final assistant reply. The exam screen now has an `Ask AI tutor` button on each
 > question that opens an accessible chat drawer, sends real multi-turn
-> conversations, and renders AI, fallback, pending, and error states.
+> conversations, and renders AI, fallback, pending, and error states. The new
+> admin-only `POST /api/ai/questions` endpoint builds a type-specific prompt
+> with the exact JSON shape and Aptis constraints, validates every generated
+> candidate through `JayContract.validateQuestionSubDoc` plus answer-key
+> integrity checks, drops invalid items with one replacement retry, and returns
+> `{ questions, dropped }` without saving anything.
 
 ---
 
@@ -129,6 +134,7 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 - [AI provider runtime](#ai-provider-runtime)
 - [Question hints and AI tutor transcript schema](#question-hints-and-ai-tutor-transcript-schema)
 - [Socratic tutor chat API](#socratic-tutor-chat-api)
+- [AI question generator API](#ai-question-generator-api)
 - [Diagnostic evaluation](#diagnostic-evaluation)
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
@@ -1072,6 +1078,98 @@ message (`model: null`, `latencyMs: 0`, `blocked: false`) plus one assistant
 document with the final returned reply, configured model when AI is enabled,
 measured `latencyMs`, matching `blocked` flag, and automatic `createdAt`.
 
+## AI question generator API
+
+`POST /api/ai/questions` is admin-only (`verifyToken` +
+`authorizeRoles('admin')`; missing token `401`, student/lecturer `403`). It is a
+preview endpoint: nothing is written to MongoDB.
+
+```http
+POST /api/ai/questions
+Authorization: Bearer <admin JWT>
+Content-Type: application/json
+
+{
+  "skill": "core",
+  "part": 1,
+  "questionType": "mcq_single",
+  "cefr": "B2",
+  "topic": "second conditional",
+  "count": 2
+}
+```
+
+Request validation (`questionGeneratorValidator.js`) returns
+`400 { "error": "Validation failed", "details": [...] }` before calling the
+provider unless:
+
+- `skill` is `core`, `listening`, `reading`, `writing`, or `speaking`;
+- `part` is the number `1`, `2`, `3`, or `4`;
+- `questionType` is one of the seven `JayContract` types (`mcq_single`,
+  `dropdown_match`, `dropdown_cloze`, `sentence_order`, `short_fields`,
+  `essay_text`, `audio_record`);
+- `cefr` is `A1`, `A2`, `B1`, `B2`, or `C1`;
+- `topic` is a non-empty trimmed string of at most **200** characters;
+- `count` is an integer from **1** to **10** inclusive.
+
+Unknown body fields are ignored. The service builds a prompt containing the
+requested skill/part/type, target CEFR, topic, requested count, the exact JSON
+object shape for that question type, and type-specific Aptis constraints:
+`mcq_single` options with a 0-based in-range `correctAnswer` index; non-empty
+`dropdownSets` whose `correctAnswer` is one of its `options`; `sentence_order`
+sentences with unique positive `order` values; `short_fields` form fields;
+`essay_text` part word limits (Part 2 `20-30`, Part 3 `30-40`, Part 4
+`120-150`); and `audio_record` official Speaking timers from
+`JayContract.validateSpeakingTimerConfig(part)` (Part 1 `0/30`, Parts 2-3
+`0/45`, Part 4 `60/120`).
+
+The model reply is parsed tolerantly (direct JSON array, `{ "questions": [...] }`,
+fenced JSON, or JSON embedded in prose), then every candidate must pass:
+
+1. `JayContract.validateQuestionSubDoc(item)`;
+2. exact `skill`, `part`, and `questionType` match with the request;
+3. non-empty `prompt`;
+4. answer-key integrity: an in-range integer MCQ index, dropdown keys present
+   in their option list, and unique positive integer sentence orders.
+
+Valid candidates are kept and invalid ones are dropped. If fewer than `count`
+valid questions remain, the service makes **one** retry for the shortfall with
+the rejection reasons in the prompt; parse failures count the requested slots
+as dropped and also retry once. Valid extras beyond `count` are ignored, and
+there is no third provider call. A malformed reply is not a provider outage:
+the endpoint still returns `200` with whatever valid subset was collected:
+
+```json
+{
+  "questions": [
+    {
+      "skill": "core",
+      "part": 1,
+      "questionType": "mcq_single",
+      "prompt": "Choose the correct option: If I ___ more time, I would travel.",
+      "contextPassage": null,
+      "options": ["had", "have", "will have"],
+      "correctAnswer": 0
+    }
+  ],
+  "dropped": 0
+}
+```
+
+Provider failures (disabled, incomplete config, timeout, network, rejected
+request, or invalid provider response) surface as readable `503` responses:
+
+```json
+{
+  "error": "AI provider is unavailable",
+  "details": ["<AiProviderError message>"]
+}
+```
+
+The response contains exactly `questions` and `dropped`; no `Test` or `Question`
+document is instantiated, saved, or modified. Provenance fields remain for the
+separate admin authoring/save flow.
+
 ## Diagnostic evaluation
 
 `server/src/services/diagnosticEvaluationService.js` maps validated raw scores
@@ -1681,6 +1779,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/config/auth.js           # JWT secret/issuer/audience Contract
 │   ├── src/config/database.js       # Atlas URI + pool Contract
 │   ├── src/controllers/aiController.js    # GET /api/ai/health
+│   ├── src/controllers/questionGeneratorController.js # POST /api/ai/questions
 │   ├── src/controllers/tutorController.js # POST /api/ai/tutor/chat
 │   ├── src/controllers/authController.js  # register, login
 │   ├── src/controllers/goalController.js  # goal upsert + roadmap generation
@@ -1697,7 +1796,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/models/Submission.js     # Attempt details, hybrid scores, and status
 │   ├── src/models/Test.js           # Test schema embedding questions
 │   ├── src/models/User.js           # User schema, indexes, password hooks
-│   ├── src/routes/aiRoutes.js       # /api/ai health + student tutor chat router
+│   ├── src/routes/aiRoutes.js       # /api/ai health + admin generator + student tutor chat router
 │   ├── src/routes/authRoutes.js     # /api/auth router
 │   ├── src/routes/goalRoutes.js     # /api/goals router
 │   ├── src/routes/studyPlanRoutes.js # /api/study-plans router
@@ -1707,6 +1806,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
 │   ├── src/services/aiProvider.js   # OpenAI-compatible chat client, retry, timeout, health
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
+│   ├── src/services/questionGeneratorService.js # prompt shape, JSON parsing, validation, retry/dropped
 │   ├── src/services/tutorService.js # Socratic prompt, leak guard, fallback, transcript persistence
 │   ├── src/services/diagnosticEvaluationService.js # CEFR mapping + user level (full + placement)
 │   ├── src/services/gradingService.js # per-question lecturer grades → skill/manual/total scores
@@ -1718,6 +1818,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/validators/authValidator.js    # pure input validation
 │   ├── src/validators/goalValidator.js    # goal body and cadence validation
 │   ├── src/validators/objectIdValidator.js # shared 24-hex ObjectId Contract
+│   ├── src/validators/questionGeneratorValidator.js # generator request body and caps
 │   ├── src/validators/studyPlanValidator.js # task id and completion validation
 │   ├── src/validators/submissionValidator.js # submission body, answers, and grade body validation
 │   ├── src/validators/testAuthoringValidator.js # admin test/question authoring rules
@@ -1768,7 +1869,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0037-ai-provider-runtime.md
 │   ├── #0038-ai-tutor-schema-and-question-provenance.md
 │   ├── #0039-socratic-tutor-chat-api.md
-│   └── #0040-tutor-chat-exam-screen.md
+│   ├── #0040-tutor-chat-exam-screen.md
+│   └── #0041-ai-question-generator-api.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1808,6 +1910,9 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── placement-controller.test.js # placement 404 without a published diagnostic
 │   ├── placement-routes.test.js     # student-only guard and placement index
 │   ├── placement.integration.test.js # opt-in one-query <500 ms placement check
+│   ├── question-generator-routes.test.js # admin guard, validation, provider stub, retry, 503
+│   ├── question-generator-service.test.js # prompt shape, parsing, integrity, retry/dropped
+│   ├── question-generator-validator.test.js # skill/part/type/CEFR/topic/count validation
 │   ├── question-provenance-model.test.js # question explanation/model/promptVersion defaults
 │   ├── roadmap-generator.test.js    # deadline math and task rotation
 │   ├── scaffold.test.js             # AG-101 structure + manifest Contract
@@ -2153,6 +2258,9 @@ built with Vite for production.
 | Tutor service                 | `node --test "tests/*.test.js"`                                                         | Socratic/strict prompts, public context no key/explanation, option key resolution, leak guard, fallback helper            |
 | Tutor chat routes             | `node --test "tests/*.test.js"`                                                         | Student guard, 400 caps, 404 missing, clean AI, strict retry, blocked/unblocked fallback, all-turn persistence            |
 | Tutor chat integration        | `node --test "tests/*.test.js"`                                                         | Opt-in local provider + DB: public context, key-after-generation guard, retry/fallback, transcript docs                   |
+| Question generator validator  | `node --test "tests/*.test.js"`                                                         | Skill/part/type/CEFR enums, trimmed topic cap, integer count 1-10, malformed bodies, unknown fields                       |
+| Question generator service    | `node --test "tests/*.test.js"`                                                         | Per-type prompt shape/constraints, JSON extraction, JayContract + key integrity, retry-once/dropped semantics             |
+| Question generator routes     | `node --test "tests/*.test.js"`                                                         | Admin-only guard, 400 before provider, exact `{ questions, dropped }`, retry, malformed output, 503 provider failures     |
 | Database                      | `node --test "tests/*.test.js"`                                                         | Pool defaults and bounds, URI scheme rejection, safe disconnect                                                           |
 | User schema                   | `node --test "tests/*.test.js"`                                                         | Required fields, email normalization, enums, indexes, password hashing, JSON redaction                                    |
 | Test schema                   | `node --test "tests/*.test.js"`                                                         | Embedded question arrays, enums, defaults, nested answer hiding, `type` + placement indexes                               |
@@ -2338,6 +2446,7 @@ gitGraph
 | `design-log/#0038-ai-tutor-schema-and-question-provenance.md` | AG-502 question hint/provenance and AiTutorTurn schema      |
 | `design-log/#0039-socratic-tutor-chat-api.md`                 | AG-503 Socratic tutor chat API, leak guard, persistence     |
 | `design-log/#0040-tutor-chat-exam-screen.md`                  | AG-504 tutor chat drawer wired into `/tests/:id`            |
+| `design-log/#0041-ai-question-generator-api.md`               | AG-505 admin AI question generator API, validation, retry   |
 
 ## Engineering rules
 
@@ -2392,6 +2501,7 @@ gitGraph
 - [x] AG-502 - Question hint/provenance schema and AiTutorTurn transcript collection
 - [x] AG-503 - Socratic tutor chat API with answer-leak guard and transcript persistence
 - [x] AG-504 - Tutor chat drawer wired into the student exam question screen
+- [x] AG-505 - Admin-only AI question generator API with validation and one replacement retry
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
