@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  audioUrlFor,
   canFinishPlacement,
   countAnswerableQuestions,
   countAnsweredQuestions,
@@ -12,17 +13,26 @@ import {
   isQuestionAnswerable,
   isQuestionAnswered,
   nextQuestion,
+  playsUsedFor,
   previousQuestion,
+  sentenceOrderForPlacement,
   toPlacementAnswers,
+  withAudioAnswer,
   withDropdownAnswer,
+  withEssayAnswer,
+  withFieldAnswer,
   withOptionAnswer,
   withPlacementError,
   withPlacementResult,
   withPlacementSubmitError,
   withPlacementSubmitting,
   withPlacementTest,
+  withSentenceMove,
+  withTrackPlay,
 } from '../client/src/placement/placementViewState.js';
-import { PLACEMENT_TEST } from './screen-fixtures.jsx';
+import { PLACEMENT_ALL_TYPES_TEST, PLACEMENT_TEST } from './screen-fixtures.jsx';
+
+const AUDIO_URL = '/uploads/audio/3f0c3a2e-1b6c-4f1f-9c2a-0d5e7a8b9c10.webm';
 
 function readyState(test = PLACEMENT_TEST) {
   return withPlacementTest(createPlacementViewState(), test);
@@ -33,13 +43,14 @@ function answeredState() {
   viewState = withOptionAnswer(viewState, 'q1', 1);
   viewState = withDropdownAnswer(viewState, 'q2', 's1', 0);
   viewState = withDropdownAnswer(viewState, 'q2', 's2', 1);
+  viewState = withAudioAnswer(viewState, 'q3', AUDIO_URL);
   return viewState;
 }
 
 describe('PlacementViewState', () => {
   it('starts loading with no answers and no result', () => {
     expect(createPlacementViewState()).toEqual({
-      version: 1,
+      version: 2,
       status: 'loading',
       test: null,
       answers: {},
@@ -49,6 +60,7 @@ describe('PlacementViewState', () => {
       submitStatus: 'idle',
       submitError: null,
       result: null,
+      playCounts: {},
     });
   });
 
@@ -75,8 +87,12 @@ describe('PlacementViewState', () => {
 
     expect(isQuestionAnswerable(choice)).toBe(true);
     expect(isQuestionAnswerable(dropdown)).toBe(true);
-    expect(isQuestionAnswerable(audio)).toBe(false);
-    expect(countAnswerableQuestions(PLACEMENT_TEST)).toBe(2);
+    expect(isQuestionAnswerable(audio)).toBe(true);
+    expect(countAnswerableQuestions(PLACEMENT_TEST)).toBe(3);
+    expect(countAnswerableQuestions(PLACEMENT_ALL_TYPES_TEST)).toBe(7);
+    for (const question of PLACEMENT_ALL_TYPES_TEST.questions) {
+      expect(isQuestionAnswerable(question), question.questionType).toBe(true);
+    }
   });
 
   it('only treats a dropdown question as answered when every set is filled', () => {
@@ -107,6 +123,10 @@ describe('PlacementViewState', () => {
     viewState = withDropdownAnswer(viewState, 'q2', 's2', 0);
 
     expect(countAnsweredQuestions(viewState)).toBe(2);
+
+    viewState = withAudioAnswer(viewState, 'q3', AUDIO_URL);
+
+    expect(countAnsweredQuestions(viewState)).toBe(3);
   });
 
   it('blocks finishing until every answerable question is answered', () => {
@@ -127,7 +147,7 @@ describe('PlacementViewState', () => {
     const emptyTest = {
       ...PLACEMENT_TEST,
       questionCount: 1,
-      questions: [PLACEMENT_TEST.questions[2]],
+      questions: [{ id: 'q-unknown', questionType: 'unknown' }],
     };
     const viewState = readyState(emptyTest);
 
@@ -168,14 +188,15 @@ describe('PlacementViewState', () => {
     expect(viewState.completedAt).toBeNull();
   });
 
-  it('rehydrates saved answers and a stored result for the same test', () => {
+  it('rehydrates saved answers, play counts, and a stored result for the same test', () => {
     const saved = {
-      version: 1,
-      test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 2 },
+      version: 2,
+      test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 3 },
       answers: {
         q1: { kind: 'option', optionIndex: 2 },
         q2: { kind: 'dropdowns', selections: { s1: 1, s2: 0 } },
       },
+      playCounts: { q3: 1 },
       currentIndex: 1,
       completedAt: '2026-11-15T09:30:00.000Z',
       result: { cefr: { finalCefr: 'B2' }, currentLevel: 'B2' },
@@ -185,6 +206,7 @@ describe('PlacementViewState', () => {
 
     expect(viewState.status).toBe('finished');
     expect(viewState.answers).toEqual(saved.answers);
+    expect(viewState.playCounts).toEqual(saved.playCounts);
     expect(viewState.currentIndex).toBe(1);
     expect(viewState.completedAt).toBe('2026-11-15T09:30:00.000Z');
     expect(viewState.result).toEqual(saved.result);
@@ -192,8 +214,8 @@ describe('PlacementViewState', () => {
 
   it('reopens an old saved attempt that has no server result', () => {
     const saved = {
-      version: 1,
-      test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 2 },
+      version: 2,
+      test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 3 },
       answers: { q1: { kind: 'option', optionIndex: 2 } },
       currentIndex: 1,
       completedAt: '2026-11-15T09:30:00.000Z',
@@ -205,22 +227,32 @@ describe('PlacementViewState', () => {
     expect(viewState.completedAt).toBeNull();
     expect(viewState.result).toBeNull();
     expect(viewState.answers).toEqual(saved.answers);
+    expect(viewState.playCounts).toEqual({});
   });
 
-  it('ignores saved answers for a different test', () => {
-    const saved = {
+  it('ignores version 1 saved progress and saved answers for a different test', () => {
+    const oldVersion = {
       version: 1,
-      test: { id: 'another-test', title: 'Other', answerableCount: 2 },
+      test: { id: PLACEMENT_TEST.id, title: PLACEMENT_TEST.title, answerableCount: 2 },
+      answers: { q1: { kind: 'option', optionIndex: 2 } },
+      currentIndex: 1,
+      completedAt: null,
+    };
+    const otherTest = {
+      version: 2,
+      test: { id: 'another-test', title: 'Other', answerableCount: 3 },
       answers: { q1: { kind: 'option', optionIndex: 0 } },
       currentIndex: 1,
       completedAt: '2026-11-15T09:30:00.000Z',
     };
 
-    const viewState = hydratePlacementViewState(saved, PLACEMENT_TEST);
+    for (const saved of [oldVersion, otherTest]) {
+      const viewState = hydratePlacementViewState(saved, PLACEMENT_TEST);
 
-    expect(viewState.status).toBe('ready');
-    expect(viewState.answers).toEqual({});
-    expect(viewState.currentIndex).toBe(0);
+      expect(viewState.status).toBe('ready');
+      expect(viewState.answers).toEqual({});
+      expect(viewState.currentIndex).toBe(0);
+    }
   });
 
   it('maps captured answers to the submission Contract in question order', () => {
@@ -229,6 +261,7 @@ describe('PlacementViewState', () => {
     expect(toPlacementAnswers(viewState)).toEqual([
       { questionId: 'q1', submittedAnswer: 1 },
       { questionId: 'q2', submittedAnswer: { s1: 0, s2: 1 } },
+      { questionId: 'q3', submittedAnswer: null, mediaUrl: AUDIO_URL },
     ]);
   });
 
@@ -278,5 +311,82 @@ describe('PlacementViewState', () => {
       details: ['Try again'],
     });
     expect(failed.answers).toEqual(answeredState().answers);
+  });
+
+  it('supports sentence order, short fields, essay, speaking, and listening tracks across all types', () => {
+    let viewState = readyState(PLACEMENT_ALL_TYPES_TEST);
+    const sentenceQuestion = PLACEMENT_ALL_TYPES_TEST.questions[2];
+    const initialOrder = sentenceOrderForPlacement(sentenceQuestion, undefined);
+
+    expect(initialOrder).toHaveLength(3);
+    expect(initialOrder[0]).toBe('s1');
+    expect(isQuestionAnswered(sentenceQuestion, undefined)).toBe(false);
+
+    const moved = withSentenceMove(viewState, 'p-sentence', 2, 'up');
+    const sentenceAnswer = moved.answers['p-sentence'];
+    const chosenOrder = sentenceAnswer.order;
+
+    expect(sentenceAnswer.kind).toBe('sentences');
+    expect(chosenOrder).toHaveLength(3);
+    expect([...chosenOrder].sort()).toEqual(['s1', 's2', 's3']);
+    expect(isQuestionAnswered(sentenceQuestion, sentenceAnswer)).toBe(true);
+    expect(withSentenceMove(moved, 'p-sentence', 0, 'down')).toBe(moved);
+
+    viewState = withOptionAnswer(moved, 'p-mcq', 1);
+    viewState = withDropdownAnswer(viewState, 'p-dropdown', 'd1', 0);
+    viewState = withFieldAnswer(viewState, 'p-fields', 'name', '  Amina  ');
+    viewState = withFieldAnswer(viewState, 'p-fields', 'city', 'London');
+    viewState = withEssayAnswer(viewState, 'p-essay', '  Please send the evening timetable.  ');
+
+    const rejectedAudio = withAudioAnswer(viewState, 'p-audio', 'https://evil.example/a.webm');
+
+    expect(rejectedAudio).toBe(viewState);
+    expect(
+      isQuestionAnswered(PLACEMENT_ALL_TYPES_TEST.questions[5], rejectedAudio.answers['p-audio'])
+    ).toBe(false);
+
+    viewState = withAudioAnswer(viewState, 'p-audio', AUDIO_URL);
+    viewState = withOptionAnswer(viewState, 'p-listening', 2);
+
+    expect(audioUrlFor(viewState, 'p-audio')).toBe(AUDIO_URL);
+    expect(audioUrlFor(viewState, 'p-essay')).toBeNull();
+    expect(playsUsedFor(viewState, 'p-listening')).toBe(0);
+
+    viewState = withTrackPlay(viewState, 'p-listening');
+    viewState = withTrackPlay(viewState, 'p-listening');
+    expect(playsUsedFor(viewState, 'p-listening')).toBe(2);
+    expect(withTrackPlay(viewState, 'p-listening')).toBe(viewState);
+    expect(canFinishPlacement(viewState)).toBe(true);
+
+    expect(toPlacementAnswers(viewState)).toEqual([
+      { questionId: 'p-mcq', submittedAnswer: 1 },
+      { questionId: 'p-dropdown', submittedAnswer: { d1: 0 } },
+      { questionId: 'p-sentence', submittedAnswer: chosenOrder },
+      { questionId: 'p-fields', submittedAnswer: { name: 'Amina', city: 'London' } },
+      { questionId: 'p-essay', submittedAnswer: 'Please send the evening timetable.' },
+      { questionId: 'p-audio', submittedAnswer: null, mediaUrl: AUDIO_URL },
+      { questionId: 'p-listening', submittedAnswer: 2 },
+    ]);
+
+    expect(withPlacementTest(viewState, PLACEMENT_ALL_TYPES_TEST).playCounts).toEqual({});
+  });
+
+  it('requires at least one non-empty short-field value and keeps only known fields', () => {
+    let viewState = readyState(PLACEMENT_ALL_TYPES_TEST);
+    const fieldsQuestion = PLACEMENT_ALL_TYPES_TEST.questions[3];
+
+    viewState = withFieldAnswer(viewState, 'p-fields', 'name', '   ');
+    viewState = withFieldAnswer(viewState, 'p-fields', 'unknown', 'Ignored');
+
+    expect(isQuestionAnswered(fieldsQuestion, viewState.answers['p-fields'])).toBe(false);
+    expect(canFinishPlacement(viewState)).toBe(false);
+
+    viewState = withFieldAnswer(viewState, 'p-fields', 'name', ' Amina ');
+    viewState = withFieldAnswer(viewState, 'p-fields', 'city', '   ');
+
+    expect(isQuestionAnswered(fieldsQuestion, viewState.answers['p-fields'])).toBe(true);
+    expect(toPlacementAnswers(viewState)).toEqual([
+      { questionId: 'p-fields', submittedAnswer: { name: 'Amina' } },
+    ]);
   });
 });

@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 5 - AG-507 live AI verification command complete.**
+> **Status: Sprint 5 - placement runner now supports all question types (Writing and Speaking included); AG-507 `verify:ai` complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -122,7 +122,11 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 > conversations (including 2 adversarial `just tell me the answer` prompts) and
 > 6 generated questions, prints leak rate, valid rate, and p95 latency, writes a
 > dated `reports/ai-verification-<date>.md` report, and exits non-zero on any
-> leak, invalid item, or provider error.
+> leak, invalid item, or provider error. The `/placement` diagnostic runner now
+> supports all seven question types—including Writing essays, Speaking
+> recording/upload, Listening audio with the two-play limit, sentence ordering,
+> and short fields—matching the mock exam, with stored progress bumped to
+> version 2.
 
 ---
 
@@ -1476,21 +1480,26 @@ to the first three as Step 1, Step 2, and Step 3. `/tests/:id` still opens from 
 direct URL: `GET /api/tests` can list papers, but no picker screen consumes it
 yet.
 
-`/placement` renders one question at a time for `mcq_single`, `dropdown_match`,
-and `dropdown_cloze` items, keeps answers in an explicit `PlacementViewState`,
-and mirrors them to `sessionStorage` under `aptis-go:placement-progress` so a
-reload or a visit to `/goals` keeps the work. Writing, speaking, ordering, and
-short-field items render with a notice because those inputs belong to the exam
-runner (FR05).
+`/placement` renders one question at a time for all seven question types:
+`mcq_single` radios, dropdown selects, sentence ordering with fixed anchors,
+short-field inputs, essay textarea with word count/limits, speaking capture via
+the shared `SpeakingRecorder` (uploaded audio preview and busy guard), and
+listening audio via the shared two-play `ListeningAudioPlayer`. Answers live in
+an explicit version 2 `PlacementViewState` and mirror to `sessionStorage` under
+`aptis-go:placement-progress` (including listening `playCounts`) so a reload or
+visit to `/goals` keeps work. Old version 1 saved progress is discarded cleanly.
 
-Finishing the diagnostic posts the answerable answers to
-`POST /api/submissions` and shows the returned provisional CEFR level, the
-assessed skills, and a note that Writing and Speaking are not assessed in the
-runner. The page calls `AuthProvider.updateUser` so the goals screen's baseline
-card is correct immediately, and a stored result rehydrates as a finished
-attempt; an older saved object without a result reopens as `ready` instead of
-claiming a level that was never computed. A failed submission keeps every answer
-and offers the same Finish button as a retry.
+Finishing the diagnostic posts every answered question—including CSV/JSON
+shapes for sentence order, short fields, essay text, and audio
+`{ submittedAnswer: null, mediaUrl }`—to `POST /api/submissions` and shows the
+returned provisional CEFR level, assessed skills, and a note that Writing and
+Speaking are graded by a lecturer after submission (with a pending-review queue
+note when the server returns `pending_review`). Finish is disabled while an
+audio recording/upload is busy. The page calls `AuthProvider.updateUser` so the
+goals screen's baseline card is correct immediately, and a stored result
+rehydrates as a finished attempt; an older saved object without a result reopens
+as `ready` instead of claiming a level that was never computed. A failed
+submission keeps every answer and offers the same Finish button as a retry.
 
 `/goals` offers the B1/B2 selector, a date-only deadline picker, and a daily
 minutes target (15-240, default 45). Validation mirrors the API: `deadline is
@@ -1911,11 +1920,11 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/history/HistoryPage.jsx  # /history results, skill trends, feedback
 │   ├── src/history/api.js           # GET /api/submissions/student/history wrapper
 │   ├── src/history/historyViewState.js # explicit HistoryViewState and skill aggregation
-│   ├── src/placement/PlacementPage.jsx          # /placement diagnostic runner and result
-│   ├── src/placement/PlacementQuestionCard.jsx  # MCQ and dropdown question inputs
+│   ├── src/placement/PlacementPage.jsx          # /placement all-type runner and result
+│   ├── src/placement/PlacementQuestionCard.jsx  # all seven type renderers, listening player, speaking recorder
 │   ├── src/placement/api.js                     # placement fetch and submission wrappers
-│   ├── src/placement/placementProgressStorage.js # sessionStorage answer mirror
-│   ├── src/placement/placementViewState.js      # explicit PlacementViewState
+│   ├── src/placement/placementProgressStorage.js # v2 sessionStorage answers + playCounts mirror
+│   ├── src/placement/placementViewState.js      # explicit PlacementViewState, all-type answers, play limit
 │   ├── src/index.css                # TailwindCSS entry (@import + @theme)
 │   ├── eslint.config.js             # Browser globals + React hooks rules
 │   ├── vite.config.js               # React + Tailwind plugins, /api + /uploads proxies
@@ -2022,7 +2031,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0040-tutor-chat-exam-screen.md
 │   ├── #0041-ai-question-generator-api.md
 │   ├── #0042-admin-generate-preview-save-draft.md
-│   └── #0043-ai-verification-cli.md
+│   ├── #0043-ai-verification-cli.md
+│   └── #0044-placement-all-question-types.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -2136,8 +2146,8 @@ Frontend test files:
 - `tests/history-view-state.test.jsx` — `HistoryViewState`, payload validation, skill aggregation, feedback extraction, labels
 - `tests/lecturer-screen.test.jsx` — queue states, readers, selection, client validation, exact PATCH body, success/error/refresh
 - `tests/lecturer-view-state.test.jsx` — `LecturerViewState`, payload validation, grade validation, transitions, media URL guards
-- `tests/placement-screen.test.jsx` — runner loading, navigation, finish gate, submission, retry
-- `tests/placement-view-state.test.jsx` — `PlacementViewState` answers, submission, and result
+- `tests/placement-screen.test.jsx` — all-type runner (writing/speaking/listening/ordering/short fields), navigation, finish gate, full submission payload, summary, retry
+- `tests/placement-view-state.test.jsx` — `PlacementViewState` v2, all-type answer shapes, sentence moves, play limit, versioned hydration, submission mapping
 - `tests/protected-route.test.jsx` — unauthenticated, wrong-role, and allowed-role routes
 - `tests/screen-fixtures.jsx` — shared student/lecturer/admin sessions, diagnostic, exam, and submission fixtures
 - `tests/setup.js` — Testing Library cleanup and matchers
@@ -2475,8 +2485,8 @@ built with Vite for production.
 | Axios client                  | `npm run test:ui`                                                                       | Bearer request header, 401 session clearing, server/network `ApiError` normalization                                      |
 | Auth context                  | `npm run test:ui`                                                                       | Session restore, login/register, logout, role mismatch, 401 state reset                                                   |
 | Protected routes              | `npm run test:ui`                                                                       | Unauthenticated redirect, wrong-role denial, allowed roles, role-home redirect, access-denied recovery                    |
-| Placement ViewState           | `npm run test:ui`                                                                       | Answer keys, dropdown completion, navigation clamping, finish gate, result hydration, submit mapping                      |
-| Placement screen              | `npm run test:ui`                                                                       | Test load, navigation, answer retention, unanswerable notice, submit + CEFR result, retry, stored result                  |
+| Placement ViewState           | `npm run test:ui`                                                                       | All seven answer types, sentence moves/fixed anchors, play limit, v2 hydration, finish gate, submission mapping           |
+| Placement screen              | `npm run test:ui`                                                                       | Test load, navigation, answer retention, Writing/Speaking/Listening/ordering/short fields, full submit, summary, retry    |
 | Goal cadence                  | `npm run test:ui`                                                                       | UTC end-of-day parsing, remaining days, tasks per day, preview caps, API validation messages                              |
 | Goal ViewState                | `npm run test:ui`                                                                       | B1/B2 targets, deadline and minutes validation, submit/success/error transitions                                          |
 | Goal screen                   | `npm run test:ui`                                                                       | B1/B2 selector, deadline picker, blocked submissions, request body, roadmap summary, server details, captured answers     |
@@ -2611,6 +2621,7 @@ gitGraph
 | `design-log/#0041-ai-question-generator-api.md`               | AG-505 admin AI question generator API, validation, retry   |
 | `design-log/#0042-admin-generate-preview-save-draft.md`       | AG-506 admin generator, editable preview, and draft save    |
 | `design-log/#0043-ai-verification-cli.md`                     | AG-507 live AI verification command, metrics, and report    |
+| `design-log/#0044-placement-all-question-types.md`            | Placement runner parity for all question types              |
 
 ## Engineering rules
 
@@ -2668,6 +2679,7 @@ gitGraph
 - [x] AG-505 - Admin-only AI question generator API with validation and one replacement retry
 - [x] AG-506 - Admin test bank generate, editable preview, and unpublished draft save
 - [x] AG-507 - Live `verify:ai` provider verification with leak/valid rates, p95, and dated report
+- [x] Placement runner — Writing, Speaking, Listening audio, sentence ordering, and short fields in `/placement`
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline

@@ -189,7 +189,7 @@ describe('Goal screen', () => {
 
     renderAt('/goals');
 
-    expect(await screen.findByText(/2 of 2 answers captured/i)).toBeInTheDocument();
+    expect(await screen.findByText(/2 of 3 answers captured/i)).toBeInTheDocument();
     expect(screen.getByText(/submissions ticket/i)).toBeInTheDocument();
   });
 
