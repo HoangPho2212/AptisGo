@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 
+import AdminTestBankPage from './admin/AdminTestBankPage.jsx';
 import AuthProvider from './auth/AuthProvider.jsx';
 import ProtectedRoute from './auth/ProtectedRoute.jsx';
 import { useAuth } from './auth/useAuth.js';
@@ -92,7 +93,7 @@ export default function App() {
             path="/admin"
             element={
               <ProtectedRoute allowedRoles={['admin']}>
-                <WorkspacePage />
+                <AdminTestBankPage />
               </ProtectedRoute>
             }
           />

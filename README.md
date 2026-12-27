@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 5 - AG-505 AI question generator API complete.**
+> **Status: Sprint 5 - AG-506 admin generate, preview, and save draft complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -113,7 +113,11 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 > with the exact JSON shape and Aptis constraints, validates every generated
 > candidate through `JayContract.validateQuestionSubDoc` plus answer-key
 > integrity checks, drops invalid items with one replacement retry, and returns
-> `{ questions, dropped }` without saving anything.
+> `{ questions, dropped }` without saving anything. The new admin test-bank
+> screen at `/admin` connects that generator to an editable preview and a
+> `Save as draft` action through `POST /api/tests` with `isPublished: false`;
+> generated MCQs convert their option index to the authoring option-text answer
+> and saved drafts stay unpublished until an admin publishes them.
 
 ---
 
@@ -142,6 +146,7 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 - [Tutor chat on the exam screen](#tutor-chat-on-the-exam-screen)
 - [Results and skill history screen](#results-and-skill-history-screen)
 - [Lecturer review workspace](#lecturer-review-workspace)
+- [Admin test bank: generate, preview, and save draft](#admin-test-bank-generate-preview-and-save-draft)
 - [Tech stack](#tech-stack)
 - [Repository layout](#repository-layout)
 - [Getting started](#getting-started)
@@ -1676,6 +1681,82 @@ message/details, and keeps the queue and drafts so the lecturer can retry.
 Drafts are in-memory only; reloading refetches the queue and starts clean. No
 backend endpoint changed for this screen.
 
+## Admin test bank: generate, preview, and save draft
+
+`/admin` is guarded by `ProtectedRoute allowedRoles={['admin']}` and uses
+`AdminShell` (brand, `Test bank` nav, signed-in admin, sign out). The page
+heading remains `Administrator workspace`; the screen connects
+`POST /api/ai/questions` (AG-505) to `POST /api/tests` (AG-409) through an
+editable preview and a draft save.
+
+`client/src/admin/adminTestBankViewState.js` owns an explicit
+`AdminTestBankViewState`:
+
+```js
+{
+  generator: { skill, part, questionType, cefr, topic, count },
+  generatorErrors: {},
+  generationStatus: 'idle' | 'generating' | 'error',
+  generationError: { message, details[] } | null,
+  preview: { questions: [], dropped: 0 },
+  draft: { title, description, type, targetCefr, durationMinutes },
+  validationErrors: [],
+  saveStatus: 'idle' | 'saving' | 'error',
+  saveError: { message, details[] } | null,
+  savedDraft: { id, title, isPublished: false, questionCount, createdAt?, updatedAt? } | null
+}
+```
+
+The generator form defaults to `core` / part `1` / `mcq_single` / `B2` / count
+`1`, validates the topic (required, trimmed, up to 200 characters) and count
+(integer 1–10) before any request, and posts `{ skill, part, questionType, cefr,
+topic, count }` with the admin bearer token. While pending the button reads
+`Generating…`; provider/API failures show an `AuthAlert` with the message and
+details and keep the previous preview for retry. A malformed `200` becomes
+`The generated questions response was incomplete.`.
+
+The preview is editable for all seven question types:
+
+- common: prompt, context passage, media URL, and `Remove question`;
+- `mcq_single`: each option and a correct-answer select (0-based index);
+- dropdown types: each set prompt, option, and correct-answer select;
+- `sentence_order`: order, text, and fixed checkbox per sentence;
+- `short_fields`: `fieldId`, `label`, `minWords`, and `maxWords` per field;
+- `essay_text`: minimum/maximum words;
+- `audio_record`: preparation/recording seconds.
+
+A dropped-count notice reports invalid candidates that were dropped and retried
+once; an empty preview shows `Generate questions to see an editable preview
+here.` Edits are immutable ViewState updates and clear previous save feedback,
+including any saved-draft confirmation. Draft details default to `type:
+practice`, `targetCefr: B2`, and `durationMinutes: 30`; title is required and
+`Test target CEFR` is limited to the create endpoint's `B1/B2/C1` enum.
+
+`Save as draft` validates the edited preview client-side first (answer-key
+integrity, sentence-order uniqueness, dropdown keys in options, field bounds,
+and required metadata), then calls `POST /api/tests` with:
+
+- `isPublished: false` always;
+- `skillModules` derived from the unique previewed question skills in order;
+- `mcq_single.correctAnswer` converted from the editable option index to the
+  selected option string for AG-409;
+- dropdown sets, sentences, form fields, word limits, and Speaking timers mapped
+  to their authoring shapes; manual types never send a top-level
+  `correctAnswer`.
+
+The button reads `Saving draft…` and disables while pending. Failure keeps every
+edit and shows the API message/details; an incomplete `201` becomes
+`The saved draft response was incomplete.`. Success replaces the button with
+`Draft saved` and shows a `Draft saved (unpublished)` status panel with the
+saved title, test id, question count, and `Unpublished until you publish it from
+test authoring.` Publishing, editing saved drafts, and adding brand-new options
+or questions inside the preview remain later admin authoring work.
+
+`tests/admin-test-bank-view-state.test.jsx` and
+`tests/admin-test-bank-screen.test.jsx` cover the contract, validation,
+generation, editing, removal, draft payload conversion, unpublished save,
+pending/error/retry states, and malformed responses.
+
 ## Security and errors
 
 `express-mongo-sanitize` runs after `express.json()` and before routes. It
@@ -1721,7 +1802,7 @@ Unknown 5xx details are logged server-side and never returned to the client.
 
 **Planned (see the SAD and ADS documents):**
 
-- React Query and the admin workspace.
+- React Query and the remaining admin account/analytics tooling.
 
 ## Repository layout
 
@@ -1729,9 +1810,13 @@ Unknown 5xx details are logged server-side and never returned to the client.
 .
 ├── client/                          # React SPA (ESM)
 │   ├── public/audio/demo-listening.wav        # local listening track for the demo seed
-│   ├── src/App.jsx                  # Router: auth portal, role workspaces, student screens
+│   ├── src/App.jsx                  # Router: auth portal, role workspaces, admin test bank, student screens
+│   ├── src/admin/AdminTestBankPage.jsx       # /admin generator, editable preview, Save as draft
+│   ├── src/admin/adminTestBankViewState.js   # explicit AdminTestBankViewState and draft payload rules
+│   ├── src/admin/api.js                      # POST /api/ai/questions + POST /api/tests wrappers
 │   ├── src/app/Brand.jsx            # Shared logo block
 │   ├── src/app/ProgressBar.jsx      # Accessible progress bar with aria-valuenow
+│   ├── src/app/AdminShell.jsx       # Admin header, test-bank nav, sign out
 │   ├── src/app/LecturerShell.jsx    # Lecturer header, review-queue nav, sign out
 │   ├── src/app/StudentShell.jsx     # Student header, navigation (incl. History), sign out
 │   ├── src/dashboard/DashboardPage.jsx        # /dashboard today checklist and progress
@@ -1870,7 +1955,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0038-ai-tutor-schema-and-question-provenance.md
 │   ├── #0039-socratic-tutor-chat-api.md
 │   ├── #0040-tutor-chat-exam-screen.md
-│   └── #0041-ai-question-generator-api.md
+│   ├── #0041-ai-question-generator-api.md
+│   └── #0042-admin-generate-preview-save-draft.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1959,6 +2045,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 
 Frontend test files:
 
+- `tests/admin-test-bank-view-state.test.jsx` — `AdminTestBankViewState`, generator/draft validation, payload mapping, save/success transitions
+- `tests/admin-test-bank-screen.test.jsx` — `/admin` generator, editable preview, remove, unpublished draft POST, errors/retry
 - `tests/auth-validation.test.jsx` — validation Contract
 - `tests/auth-portal.test.jsx` — route, role, API, session, and consent behaviour
 - `tests/auth-context.test.jsx` — session restore, login/register, logout, and 401 state
@@ -1981,7 +2069,7 @@ Frontend test files:
 - `tests/placement-screen.test.jsx` — runner loading, navigation, finish gate, submission, retry
 - `tests/placement-view-state.test.jsx` — `PlacementViewState` answers, submission, and result
 - `tests/protected-route.test.jsx` — unauthenticated, wrong-role, and allowed-role routes
-- `tests/screen-fixtures.jsx` — shared student/lecturer sessions, diagnostic, exam, and submission fixtures
+- `tests/screen-fixtures.jsx` — shared student/lecturer/admin sessions, diagnostic, exam, and submission fixtures
 - `tests/setup.js` — Testing Library cleanup and matchers
 - `vitest.config.mjs` — jsdom, React/Axios dedupe, and `tests/**/*.test.jsx` discovery
 
@@ -2334,6 +2422,8 @@ built with Vite for production.
 | Submit confirmation           | `npm run test:ui`                                                                       | Summary counts, unanswered warning, default focus, Tab trap, Escape/backdrop cancel, focus return, confirm posts once     |
 | Lecturer ViewState            | `npm run test:ui`                                                                       | Server-pinned bounds, payload validation, drafts/selection, grade validation, success/error/empty transitions, URL guard  |
 | Lecturer review screen        | `npm run test:ui`                                                                       | Queue loading/empty/error/retry/refresh, readers, selection drafts, client block, exact PATCH body/auth, confirm, failure |
+| Admin test bank ViewState     | `npm run test:ui`                                                                       | Server-pinned generator caps, validation, preview edits, answer-key rules, MCQ index mapping, save states                 |
+| Admin test bank screen        | `npm run test:ui`                                                                       | `/admin` generator POST, editable preview/remove, draft POST with `isPublished: false`, pending/error/retry, success      |
 | Auth unit (TC01–TC03)         | `npm run test:jest`                                                                     | Register happy/validation/duplicate, login happy/negative, lecturer role guard                                            |
 | Auth API (TC01–TC03)          | `postman collection run postman/collections/aptis-go-auth`                              | Live registration, duplicate email, login, wrong password, unknown email; 11 assertions                                   |
 | Auth round-trip               | `MONGODB_TEST_URI=... node --test tests/auth.integration.test.js`                       | Register 201, role forcing, bcrypt, duplicate 409, login 200/401, token claims                                            |
@@ -2447,6 +2537,7 @@ gitGraph
 | `design-log/#0039-socratic-tutor-chat-api.md`                 | AG-503 Socratic tutor chat API, leak guard, persistence     |
 | `design-log/#0040-tutor-chat-exam-screen.md`                  | AG-504 tutor chat drawer wired into `/tests/:id`            |
 | `design-log/#0041-ai-question-generator-api.md`               | AG-505 admin AI question generator API, validation, retry   |
+| `design-log/#0042-admin-generate-preview-save-draft.md`       | AG-506 admin generator, editable preview, and draft save    |
 
 ## Engineering rules
 
@@ -2502,6 +2593,7 @@ gitGraph
 - [x] AG-503 - Socratic tutor chat API with answer-leak guard and transcript persistence
 - [x] AG-504 - Tutor chat drawer wired into the student exam question screen
 - [x] AG-505 - Admin-only AI question generator API with validation and one replacement retry
+- [x] AG-506 - Admin test bank generate, editable preview, and unpublished draft save
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
