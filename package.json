@@ -17,7 +17,8 @@
     "install:all": "npm install && npm --prefix client install && npm --prefix server install",
     "dev:client": "npm --prefix client run dev",
     "dev:server": "npm --prefix server run dev",
-    "seed:demo": "npm --prefix server run seed:demo --"
+    "seed:demo": "npm --prefix server run seed:demo --",
+    "verify:ai": "node scripts/verify-ai.js"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

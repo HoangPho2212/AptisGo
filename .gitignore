@@ -27,6 +27,7 @@ out/
 # --- Test artifacts & coverage ---
 coverage/
 .nyc_output/
+reports/
 test-results/
 playwright-report/
 blob-report/

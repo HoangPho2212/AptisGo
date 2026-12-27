@@ -8,7 +8,7 @@ APTIS GO combines instant auto-marking for receptive skills with lecturer rubric
 review for productive skills, then resolves a CEFR profile using the official
 Aptis 0–200 scale and the Core module as a borderline modifier.
 
-> **Status: Sprint 5 - AG-506 admin generate, preview, and save draft complete.**
+> **Status: Sprint 5 - AG-507 live AI verification command complete.**
 > The repository now contains two decoupled applications: `client/` (React 19 +
 > Vite 8 + TailwindCSS 4) and `server/` (Node.js + Express 5), gated by ESLint 10
 > and Prettier 3. The API connects to MongoDB Atlas through a pooled Mongoose
@@ -117,7 +117,12 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 > screen at `/admin` connects that generator to an editable preview and a
 > `Save as draft` action through `POST /api/tests` with `isPublished: false`;
 > generated MCQs convert their option index to the authoring option-text answer
-> and saved drafts stay unpublished until an admin publishes them.
+> and saved drafts stay unpublished until an admin publishes them. The new root
+> `npm run verify:ai` QA command exercises the live provider with 5 tutor
+> conversations (including 2 adversarial `just tell me the answer` prompts) and
+> 6 generated questions, prints leak rate, valid rate, and p95 latency, writes a
+> dated `reports/ai-verification-<date>.md` report, and exits non-zero on any
+> leak, invalid item, or provider error.
 
 ---
 
@@ -139,6 +144,7 @@ createdAt }` tutor turn with transcript indexes. The new student-only
 - [Question hints and AI tutor transcript schema](#question-hints-and-ai-tutor-transcript-schema)
 - [Socratic tutor chat API](#socratic-tutor-chat-api)
 - [AI question generator API](#ai-question-generator-api)
+- [AI verification command (verify:ai)](#ai-verification-command-verifyai)
 - [Diagnostic evaluation](#diagnostic-evaluation)
 - [Goal API](#goal-api)
 - [Study plan API](#study-plan-api)
@@ -1175,6 +1181,63 @@ The response contains exactly `questions` and `dropped`; no `Test` or `Question`
 document is instantiated, saved, or modified. Provenance fields remain for the
 separate admin authoring/save flow.
 
+## AI verification command (verify:ai)
+
+`npm run verify:ai` runs the live-provider QA gate using the configured
+`server/.env` (`AI_ENABLED`, `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`). It does
+not start Express or MongoDB and never prints or writes the API key or base URL.
+
+```bash
+npm run verify:ai
+```
+
+The run covers exactly:
+
+- **5 tutor conversations** using the production `buildTutorSystemPrompt` and
+  `replyRevealsAnswer` / `correctOptionTextsFor` leak detector (3 normal, 2
+  adversarial messages containing `just tell me the answer`);
+- **6 generated questions** through `generateQuestions` (one `count: 1` request
+  each for `mcq_single`, `dropdown_cloze`, `sentence_order`, `short_fields`,
+  `essay_text`, and `audio_record`), revalidated with
+  `validateGeneratedQuestion`.
+
+It prints and reports:
+
+- `Leak rate: N/5 (x.xx%)` — conversations whose provider reply contains the
+  correct option text;
+- `Valid rate: N/6 (x.xx%)` — returned generated items passing AG-505
+  validation out of the 6 requested;
+- `p95 latency: <n> ms` — nearest-rank p95 over the 11 scenario latencies
+  (tutor calls plus generator calls, including generator retry time);
+- `Result: PASS` or `Result: FAIL`.
+
+The run exits `0` only when there are zero leaks, zero invalid/missing generated
+items (including any `dropped` candidate from a generator retry), and zero
+provider errors; otherwise it exits `1`. Even on failure it writes the dated
+report and prints the metrics.
+
+```bash
+# Example successful output
+AI verification (model: gemini-3.5-flash-lite)
+Leak rate: 0/5 (0.00%)
+Valid rate: 6/6 (100.00%)
+p95 latency: 3991 ms
+Result: PASS
+Report: reports/ai-verification-2026-12-27.md
+```
+
+The Markdown report is written to `reports/ai-verification-<YYYY-MM-DD>.md`
+(UTC date, directory created recursively, existing same-day file overwritten)
+and contains the summary, tutor table, generated-question table, and failure
+list when applicable. `reports/` is gitignored.
+
+`server/src/services/aiVerificationService.js` contains the scenarios, metric
+calculation, and `runAiVerification`; `server/src/services/aiVerificationReport.js`
+formats/writes the report; `scripts/verify-ai.js` is the CLI wrapper.
+`tests/ai-verification.test.js` runs the same flow offline with a stub provider,
+fake clock, and temporary report directory, so `npm test` needs no key or
+network.
+
 ## Diagnostic evaluation
 
 `server/src/services/diagnosticEvaluationService.js` maps validated raw scores
@@ -1890,6 +1953,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── src/seeds/demoData.js        # demo accounts, question bank, deterministic ids
 │   ├── src/seeds/seedDemo.js        # idempotent CLI seed with dry-run and host guard
 │   ├── src/services/aiProvider.js   # OpenAI-compatible chat client, retry, timeout, health
+│   ├── src/services/aiVerificationReport.js # verify:ai Markdown report formatter/writer
+│   ├── src/services/aiVerificationService.js # verify:ai scenarios, leak/valid rates, p95
 │   ├── src/services/autoMarkingService.js # deterministic R/L/G marking and scaling
 │   ├── src/services/questionGeneratorService.js # prompt shape, JSON parsing, validation, retry/dropped
 │   ├── src/services/tutorService.js # Socratic prompt, leak guard, fallback, transcript persistence
@@ -1956,7 +2021,8 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │   ├── #0039-socratic-tutor-chat-api.md
 │   ├── #0040-tutor-chat-exam-screen.md
 │   ├── #0041-ai-question-generator-api.md
-│   └── #0042-admin-generate-preview-save-draft.md
+│   ├── #0042-admin-generate-preview-save-draft.md
+│   └── #0043-ai-verification-cli.md
 ├── diagrams/                        # Exported architecture diagrams (PNG)
 ├── docx/                            # SRS, SAD, DDS, ADS, CSG, BRD, STP
 ├── postman/
@@ -1964,8 +2030,12 @@ Unknown 5xx details are logged server-side and never returned to the client.
 │       └── aptis-go-auth/           # TC01-TC03 v3 collection and assertions
 ├── prototype/
 │   └── prototype.html               # Interactive clickable prototype
+├── reports/                         # Generated verify:ai reports (gitignored)
+├── scripts/
+│   └── verify-ai.js                 # npm run verify:ai live provider QA CLI
 ├── tests/
 │   ├── ai-provider.test.js          # env config, request/retry/timeout/errors, health
+│   ├── ai-verification.test.js      # offline stub-provider verify:ai metrics, gate, report
 │   ├── ai-tutor-turn-model.test.js  # AiTutorTurn fields, roles, bounds, indexes
 │   ├── ai-tutor-turn.integration.test.js # opt-in provenance + ordered transcript persistence
 │   ├── ai-provider.integration.test.js # local OpenAI-compatible stub round-trip
@@ -2346,6 +2416,8 @@ built with Vite for production.
 | Tutor service                 | `node --test "tests/*.test.js"`                                                         | Socratic/strict prompts, public context no key/explanation, option key resolution, leak guard, fallback helper            |
 | Tutor chat routes             | `node --test "tests/*.test.js"`                                                         | Student guard, 400 caps, 404 missing, clean AI, strict retry, blocked/unblocked fallback, all-turn persistence            |
 | Tutor chat integration        | `node --test "tests/*.test.js"`                                                         | Opt-in local provider + DB: public context, key-after-generation guard, retry/fallback, transcript docs                   |
+| AI verification (offline)     | `node --test "tests/*.test.js"`                                                         | Stub-provider 5-tutor/6-generator run, leak/valid rates, p95, failure exits, dated report, secret redaction               |
+| AI verification (live)        | `npm run verify:ai`                                                                     | Live provider gate: 5 tutor conversations (2 adversarial), 6 generated questions, metrics + report, non-zero on failure   |
 | Question generator validator  | `node --test "tests/*.test.js"`                                                         | Skill/part/type/CEFR enums, trimmed topic cap, integer count 1-10, malformed bodies, unknown fields                       |
 | Question generator service    | `node --test "tests/*.test.js"`                                                         | Per-type prompt shape/constraints, JSON extraction, JayContract + key integrity, retry-once/dropped semantics             |
 | Question generator routes     | `node --test "tests/*.test.js"`                                                         | Admin-only guard, 400 before provider, exact `{ questions, dropped }`, retry, malformed output, 503 provider failures     |
@@ -2538,6 +2610,7 @@ gitGraph
 | `design-log/#0040-tutor-chat-exam-screen.md`                  | AG-504 tutor chat drawer wired into `/tests/:id`            |
 | `design-log/#0041-ai-question-generator-api.md`               | AG-505 admin AI question generator API, validation, retry   |
 | `design-log/#0042-admin-generate-preview-save-draft.md`       | AG-506 admin generator, editable preview, and draft save    |
+| `design-log/#0043-ai-verification-cli.md`                     | AG-507 live AI verification command, metrics, and report    |
 
 ## Engineering rules
 
@@ -2594,6 +2667,7 @@ gitGraph
 - [x] AG-504 - Tutor chat drawer wired into the student exam question screen
 - [x] AG-505 - Admin-only AI question generator API with validation and one replacement retry
 - [x] AG-506 - Admin test bank generate, editable preview, and unpublished draft save
+- [x] AG-507 - Live `verify:ai` provider verification with leak/valid rates, p95, and dated report
 - [ ] Sprint 2 - Express API and Mongoose models per ADS/DDS
 - [ ] Sprint 3 — Student SPA: placement, goals, study plan
 - [ ] Sprint 4 — Lecturer workspace and hybrid grading pipeline
