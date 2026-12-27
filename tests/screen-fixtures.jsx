@@ -25,6 +25,17 @@ export const LECTURER_SESSION = {
   },
 };
 
+export const ADMIN_SESSION = {
+  token: 'signed.jwt.token',
+  tokenType: 'Bearer',
+  user: {
+    id: 'admin-1',
+    name: 'System Administrator',
+    email: 'admin@aptisgo.demo',
+    role: 'admin',
+  },
+};
+
 export const PLACEMENT_TEST = {
   id: 'test-placement-1',
   title: 'Placement Diagnostic (demo)',
